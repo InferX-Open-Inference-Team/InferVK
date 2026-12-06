@@ -242,6 +242,39 @@ static void clearWeights() {
     gSTs.clear();
 }
 
+// One weight pool for every stage, rewound instead of reallocated.
+//
+// Freeing a multi-GB vkAllocateMemory does not give the pages back on AMD/WDDM until the driver
+// feels pressure, so the old "destroy then allocate" dance at each stage boundary double-booked
+// VRAM: CLIP-G's 3162 MB block stayed committed while the UNet took its own 2970 MB, and at
+// 768x1024 the step arena only fitted at 1244 MB before even the 64 MB scratch failed. Reusing
+// the pool costs nothing (same usage flags, offsets restart at zero) and removes the overlap
+// entirely. `keepPool` is false only for the VAE, whose decode needs a ~3 GB step arena beside it
+// and therefore wants the small pool back.
+static void ensureParamArena(uint64_t bytes, bool hostVisible, bool keepPool = true) {
+    clearWeights();
+    G.paramBytes = bytes;
+    if (keepPool && G.paramArena.buffer() != VK_NULL_HANDLE && G.paramHostVisible == hostVisible &&
+        G.paramArena.cap() >= bytes) {
+        vkDeviceWaitIdle(G.eng.device());
+        G.paramArena.rewind(0);
+        std::printf("[arena] weight pool %.0f MB (reused for %.0f MB)\n", G.paramArena.cap() / 1048576.0,
+                    bytes / 1048576.0);
+        return;
+    }
+    if (hostVisible == G.paramHostVisible) G.paramPoolBytes = std::max(G.paramPoolBytes, bytes);
+    // A keepPool stage is sized to the high-water mark so the next stage reuses it outright; a
+    // transient stage (the VAE) asks for exactly what it needs.
+    const uint64_t want = keepPool ? std::max(bytes, G.paramPoolBytes) : bytes;
+    vkDeviceWaitIdle(G.eng.device());
+    G.paramArena.destroy();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    G.paramArena.init(G.eng.device(), G.eng.physDevice(), want, !hostVisible, hostVisible);
+    G.paramHostVisible = hostVisible;
+    std::printf("[arena] weight pool %.0f MB (allocated for %.0f MB)\n", G.paramArena.cap() / 1048576.0,
+                bytes / 1048576.0);
+}
+
 // ================================================================ weight loading
 
 
@@ -1104,15 +1137,9 @@ static void loadOneTextEncoder(const GenParams& p, int phase) {
             sumTe(phase == 0 ? "conditioner.embedders.0.transformer." : "conditioner.embedders.1.model.");
     }
     uint64_t teMb = teKnown ? (teBytes >> 20) + 256 : fileBytes * 2 / 1048576 + 512;
-    G.paramBytes = std::min<uint64_t>(std::max<uint64_t>(teMb, 512), phase == 0 ? 2048 : 6144) << 20;
-    clearWeights();
-    // Destroy the old arena explicitly and give the AMD driver a moment to reclaim the
-    // device-local pages. Otherwise UNet (2.9 GB) and CLIP-G (3.1 GB) can overlap in the
-    // driver's accounting and the CLIP-G allocation fails with OUT_OF_HOST_MEMORY.
-    G.paramArena.destroy();
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    const uint64_t teArena = std::min<uint64_t>(std::max<uint64_t>(teMb, 512), phase == 0 ? 2048 : 6144) << 20;
     G.eng.initArenas(192ull << 20, 192ull << 20);  // CLIP attention peaks near 77x77x1280
-    G.paramArena.init(G.eng.device(), G.eng.physDevice(), G.paramBytes, true, false);
+    ensureParamArena(teArena, false);
     std::printf("%s arena: %.0f MB\n", what, G.paramBytes / 1048576.0);
 
     if (ggufFile) {
@@ -2887,10 +2914,10 @@ static void upscaleImageBicubic(std::vector<float>& img, uint32_t& w, uint32_t& 
 // The VAE cannot live beside the UNet in the weight arena, so both the encode and the decode pass
 // hand the text-encoder/UNet arena back before loading it.
 static void prepareVaeArena(const GenParams& p) {
-    clearWeights();
     // the sampler's step arena is still resident here; drop it first or the VAE cannot get room
     G.eng.initArenas(128ull << 20, 128ull << 20);
-    G.paramArena.init(G.eng.device(), G.eng.physDevice(), 640ull << 20, true, false);
+    // The decode takes a ~3 GB step arena, so the VAE must hand the big UNet pool back.
+    ensureParamArena(640ull << 20, false, false);
     loadVaeWeights(p);
 }
 
@@ -3649,10 +3676,9 @@ bool loadModel(EvalModel& m, const GenParams& in, const ProgressFn& onProgress, 
             return true;
         }
         report(onProgress, Progress::Kind::Load, 0, 0, 0.02, 0.0, "loading UNet");
-        clearWeights();
         G.paramBytes = unetParamBytes(p);
         G.eng.initArenas(256ull << 20, 256ull << 20);
-        G.paramArena.init(G.eng.device(), G.eng.physDevice(), G.paramBytes, !p.weightsHost, p.weightsHost);
+        ensureParamArena(G.paramBytes, p.weightsHost);
         std::printf("unet arena: %.0f MB (%s)\n", G.paramBytes / 1048576.0,
                     p.weightsHost ? "host memory, PCIe-streamed" : "device-local");
         auto t0 = std::chrono::steady_clock::now();
@@ -4199,15 +4225,10 @@ static uint64_t stBytesF32(Safetensors& st, const std::string& prefix) {
     return need;
 }
 
-// Same teardown/rebuild dance as loadOneTextEncoder: the driver keeps the old pages alive for
-// a moment, so the arena is destroyed, the device idles briefly, then the new one is taken.
+// Transient stage (image encoder, ip-adapter, VAE): same pool policy as everywhere else.
 static void beginTempArena(uint64_t paramBytes, uint64_t stepBytes, uint64_t scratchBytes) {
-    clearWeights();
-    G.paramBytes = paramBytes;
-    G.paramArena.destroy();
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
     G.eng.initArenas(stepBytes, scratchBytes);
-    G.paramArena.init(G.eng.device(), G.eng.physDevice(), G.paramBytes, true, false);
+    ensureParamArena(paramBytes, false);
 }
 
 // linear() over a row slice of a fused projection. Unused by the ViT-H tower (its q/k/v are
@@ -5010,15 +5031,8 @@ RunResult run(EvalModel& m, const GenParams& in, const ProgressFn& onProgress) {
         // upload needs its own.
         G.eng.releaseUploadStaging();
         auto tU0 = std::chrono::steady_clock::now();
-        clearWeights();
         G.paramBytes = unetParamBytes(p);
-        G.paramArena.destroy();
-        // AMD WDDM reclaims freed device-local lazily; 3 GB CLIP-G arena needs ~2 s to
-        // fully drain. 150 ms left the old pages committed, so the next 4 GB step-arena
-        // allocation saw ~3.5 GB less headroom and the driver refused it.
-        vkDeviceWaitIdle(G.eng.device());
-        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-        G.paramArena.init(G.eng.device(), G.eng.physDevice(), G.paramBytes, !p.weightsHost, p.weightsHost);
+        ensureParamArena(G.paramBytes, p.weightsHost);
         loadUnet(p);
         uploadIpLayers();
         uint32_t Lw = width / 8, Lh = height / 8;

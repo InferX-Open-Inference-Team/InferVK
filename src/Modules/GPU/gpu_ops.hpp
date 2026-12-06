@@ -34,6 +34,8 @@ struct GContext {
     BufRef hp;                   // device-side hyperparameters (lr/b1/b2/eps/wd/invBc1/invBc2/b2t) — required for replay
     bool stepPreZeroed = false;  // true: the training driver zeroed the whole step arena (skip per-tensor zeroing)
     uint64_t paramBytes = 0;
+    bool paramHostVisible = false;   // mode of the live weight pool (device-local vs host-visible)
+    uint64_t paramPoolBytes = 0;     // high-water mark: the pool is sized once for the biggest stage
     bool allocGradArena = true;  // set false for pure inference to save one paramBytes worth of VRAM
     uint64_t stepBytes = 2048ull << 20;
     uint64_t scratchBytes = 256ull << 20;
