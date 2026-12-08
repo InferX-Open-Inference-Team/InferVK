@@ -1244,6 +1244,7 @@ std::string gLastSampleError;
 
 void sampleX0(const Config& cfg, const std::string& weightsPath, const std::vector<Coord>& coords,
               const std::vector<float>& cond, int steps, float guidance, float cfgLo, float cfgHi,
+              unsigned seed,
               const std::vector<float>& noise, std::vector<float>& out,
               const std::function<void(int, int)>& onStep) {
     gLastSampleError.clear();
@@ -1253,14 +1254,14 @@ void sampleX0(const Config& cfg, const std::string& weightsPath, const std::vect
     std::vector<float> uncond;
     if (guidance > 1.0f) uncond.assign(cond.size(), 0.0f);
     std::vector<float> xCond, xUncond;
-    // Flow matching, x0-parameterised. t runs 1 -> 0 (1 = pure noise, 0 = clean SDF), and the
-    // Euler step is x_next = x0 + (t_next / t) * (x - x0). The previous loop ran t upwards from
-    // 0 and rebuilt x as x0 * t_next + noise * (1 - t_next) with fresh noise every step, so the
-    // model was shown a clean-time embedding for a noise input and the trajectory never
-    // converged: the decoded field saturated at +-1 and marched out as a solid blob.
+
+    // Official Direct3D-V3 x0-prediction sampler:
+    //   timesteps = linspace(0, 1, steps+1),  t runs 0 -> 1 (pure noise -> clean data)
+    //   at each step: x0 = model(x, t, cond);  x_next = x0 * t_next + eps * (1 - t_next)
+    // where eps is a fresh standard normal draw each step, seeded deterministically.
     for (int i = 0; i < steps; i++) {
-        float t = 1.0f - (float)i / (float)steps;
-        float tn = 1.0f - (float)(i + 1) / (float)steps;
+        float t  = (float)i / (float)steps;           // 0 -> 1
+        float tn = (float)(i + 1) / (float)steps;
         ForwardResult a = forward(cfg, weightsPath, out, coords, t, cond, xCond);
         if (!a.ok) {
             gLastSampleError = a.error;
@@ -1275,18 +1276,20 @@ void sampleX0(const Config& cfg, const std::string& weightsPath, const std::vect
                 if (onStep) onStep(i + 1, steps);
                 return;
             }
-            // cfg_interval from config.json: guidance only inside [lo, hi] of the flow.
-            const bool inInterval = (t <= cfgHi) && (t >= cfgLo);
+            // cfg_interval: guidance active when t > lo (or lo==0) AND t < hi, matching the
+            // official mask: (t < high) & ((low == 0) | (t > low))
+            const bool inInterval = (t < cfgHi) && ((cfgLo == 0.0f) || (t > cfgLo));
             const float g = inInterval ? guidance : 1.0f;
             for (size_t k = 0; k < n; k++) x0[k] = xUncond[k] + g * (xCond[k] - xUncond[k]);
         }
         for (float& f : x0) f = std::max(-1.0f, std::min(1.0f, f));
-        if (tn <= 0.0f) {
-            out = x0;
-        } else {
-            const float r = tn / t;
-            for (size_t k = 0; k < n; k++) out[k] = x0[k] + r * (out[k] - x0[k]);
-        }
+        // Fresh noise draw for this step; seed + step index keeps it reproducible.
+        std::mt19937 rng(seed + (unsigned)i);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> eps(n);
+        for (size_t k = 0; k < n; k++) eps[k] = nd(rng);
+        // Official update: x_next = x0 * t_next + eps * (1 - t_next)
+        for (size_t k = 0; k < n; k++) out[k] = x0[k] * tn + eps[k] * (1.0f - tn);
         if (onStep) onStep(i + 1, steps);
     }
 }

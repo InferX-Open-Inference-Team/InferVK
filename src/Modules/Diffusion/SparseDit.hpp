@@ -86,10 +86,12 @@ ForwardResult forward(const Config& cfg, const std::string& weightsPath,
 // Error of the last sampleX0 run, empty when it finished every step.
 extern std::string gLastSampleError;
 
-// x0 flow sampler (official algorithm). `noise` is the initial Gaussian; returns final latents.
+// x0 flow sampler (official algorithm). `noise` is the initial Gaussian (used as x at t=0);
+// `seed` drives the per-step fresh noise. Returns final latents.
 void sampleX0(const Config& cfg, const std::string& weightsPath,
               const std::vector<Coord>& coords, const std::vector<float>& cond,
               int steps, float guidance, float cfgLo, float cfgHi,
+              unsigned seed,
               const std::vector<float>& noise, std::vector<float>& out,
               const std::function<void(int, int)>& onStep);
 
