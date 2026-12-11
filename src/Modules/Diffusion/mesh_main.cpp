@@ -62,6 +62,8 @@ static void usage() {
         "  --check            resolve every weight of the package on the host, no GPU\n"
         "  --dry-run          parse the package and print the plan without touching the GPU\n"
         "  --no-weld         keep one vertex per triangle corner instead of sharing them\n"
+        "  --mc              extract with marching cubes (fewer, larger triangles) instead of\n"
+        "                    marching tetrahedra\n"
         "  --probe <dir>     print 3D model package layout (header only, no weights loaded)\n"
         "  -h, --help        this text\n"
         "\n"
@@ -284,7 +286,7 @@ int main(int argc, char** argv) {
         synthSparse, coarseMesh;
     int maxTokens = 150000;
     SpditOpts so;
-    bool spdit = false, weld = true;
+    bool spdit = false, weld = true, useMc = false;
     int res = 0, patch = 8;
     float iso = 0.0f, spacing = 1.0f;
     bool isoSet = false;
@@ -327,6 +329,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed") so.seed = (unsigned)std::strtoul(val().c_str(), nullptr, 10);
         else if (a == "--dry-run") so.dryRun = true;
         else if (a == "--no-weld") weld = false;
+        else if (a == "--mc") useMc = true;
         else if (a == "--check") so.check = true;
         else { std::printf("error: unknown option %s\n", a.c_str()); return 1; }
     }
@@ -525,8 +528,11 @@ int main(int argc, char** argv) {
     }
 
     ofc::mesh::Mesh m;
-    std::printf("extracting iso-surface (iso=%.3f, spacing=%.3f) ...\n", iso, spacing);
-    if (!ofc::mesh::marchingTetrahedra(sdf, res, res, res, iso, spacing, m, err)) {
+    std::printf("extracting iso-surface (%s, iso=%.3f, spacing=%.3f) ...\n", useMc ? "marching cubes" : "marching tetrahedra",
+                iso, spacing);
+    const bool extracted = useMc ? ofc::mesh::marchingCubes(sdf, res, res, res, iso, spacing, m, err)
+                                 : ofc::mesh::marchingTetrahedra(sdf, res, res, res, iso, spacing, m, err);
+    if (!extracted) {
         std::printf("error: %s\n", err.c_str()); return 1;
     }
     std::printf("mesh: %u vertices, %u triangles\n", m.vertexCount(), m.triangleCount());
