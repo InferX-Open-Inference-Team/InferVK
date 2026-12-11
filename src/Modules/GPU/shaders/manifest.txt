@@ -94,11 +94,10 @@ sa_causal_mask.spv sa_causal_mask.comp
 # joint-attention DiT (Flux / SD3): fp8 weights, adaLN modulation, 3-axis RoPE, T5 bias
 gemm_nt_fp8.spv gemm_nt_fp8.comp
 modulate.spv modulate.comp
-flux_rope.spv flux_rope.comp
+rope_axis.spv rope_axis.comp
 attn_bias.spv attn_bias.comp
 
 # Direct3D-V3 sparse DiT
-spdit_rope.spv spdit_rope.comp
 spdit_scatter_heads.spv spdit_scatter_heads.comp
 
 # tile-size / fused-bias variants of gemm_nt_q8_v

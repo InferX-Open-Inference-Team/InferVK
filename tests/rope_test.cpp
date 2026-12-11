@@ -2,11 +2,14 @@
 // Build: cmake --build build --target rope_test
 // Run:   ./rope_test [spvDir]
 //
-// There are four RoPE kernels and they differ in more than parameters: the pairing (half-split
-// versus adjacent), where the angle comes from (a position array plus a computed frequency, a
-// precomputed cos/sin table, a per-token coordinate array, or a grid position derived from the
-// token index), and whether they rotate one buffer or a q/k pair. Before any of that is merged,
-// each variant needs a reference to be checked against - which is what this file is.
+// There are three RoPE kernels left. `rope_axis` covers both diffusion layouts (three axes from a
+// coordinate array, and three axes from the token's grid position) because they turned out to be
+// the same operator once the axis width is expressed in pairs. `rope_fwd` (half-split, position
+// array, out-of-place) and `sa_rope` (half-split, partial rotary, precomputed cos/sin, strided)
+// remain separate: they rotate a different half-pairing and their binding sets do not overlap
+// with rope_axis, so folding them in would mean five bindings and dummy buffers at every call.
+//
+// Each variant is checked against a CPU reference written from its own definition.
 //
 // Every case runs the GPU kernel and the CPU reference over the same inputs and reports the worst
 // relative error. The references are written from the shader's own definition, so they also serve
@@ -78,25 +81,33 @@ std::vector<float> refSaRope(const std::vector<float>& x, const std::vector<floa
     return o;
 }
 
-// ---------------------------------------------------------------- spdit_rope
+// ---------------------------------------------------------------- rope_axis
 //
-// In-place q and k. Adjacent pairing (2p, 2p+1). The head is split into `dim` equal axes of
-// freqDim pairs each; axis a takes its position from coords[i*4 + a + 1].
-struct PC_spdit {
-    uint32_t n, heads, hd, freqDim, dim;
+// In-place, adjacent pairing (2p, 2p+1), multi-axis. Covers both the Direct3D-V3 layout (three
+// equal axes reading a coordinate array) and the Flux layout (three axes of different widths
+// reading the token's grid row/column, axis 0 rotating by zero).
+struct PC_axis {
+    uint32_t n, heads, hd, nBuf, posMode, gridW, off1, off2, fd0, fd1, fd2;
     float base;
 };
 
+// Which axis a pair belongs to, and its index within that axis.
+void axisOf(uint32_t p, const PC_axis& c, uint32_t& axis, uint32_t& j, uint32_t& fd) {
+    if (p >= c.off2)      { axis = 2u; j = p - c.off2; fd = c.fd2; }
+    else if (p >= c.off1) { axis = 1u; j = p - c.off1; fd = c.fd1; }
+    else                  { axis = 0u; j = p;           fd = c.fd0; }
+}
+
 void refSpditRope(std::vector<float>& q, std::vector<float>& k, const std::vector<uint32_t>& coords,
-                  const PC_spdit& p) {
+                  const PC_axis& p, uint32_t tokens) {
     const uint32_t pairs = p.hd / 2u;
-    for (uint32_t i = 0; i < p.n; ++i)
+    for (uint32_t i = 0; i < tokens; ++i)
         for (uint32_t h = 0; h < p.heads; ++h)
             for (uint32_t pi = 0; pi < pairs; ++pi) {
-                const uint32_t axis = pi / p.freqDim;
-                if (axis >= p.dim) continue;
-                const uint32_t fi = pi % p.freqDim;
-                const float freq = 1.0f / std::pow(p.base, (float)fi / (float)p.freqDim);
+                uint32_t axis, fi, fd;
+                axisOf(pi, p, axis, fi, fd);
+                if (fi >= fd) continue;
+                const float freq = 1.0f / std::pow(p.base, (float)fi / (float)fd);
                 const float angle = (float)coords[(size_t)i * 4 + axis + 1] * freq;
                 const float c = std::cos(angle), s = std::sin(angle);
                 const size_t a = ((size_t)i * p.heads + h) * p.hd + pi * 2u;
@@ -111,37 +122,20 @@ void refSpditRope(std::vector<float>& q, std::vector<float>& k, const std::vecto
 
 // ---------------------------------------------------------------- flux_rope
 //
-// In-place single buffer. Adjacent pairing. Three axes of widths a0/a1/a2 pairs; axis 0 carries
-// position 0 so its pairs are left alone, the other two read the token's grid row and column.
-// Note `n` is the invocation count, not the token count: the kernel guards on the flat index and
-// derives the token from it, so callers pass tokens*heads*hd/2.
-struct PC_flux {
-    uint32_t n, heads, hd, gridW;
-    uint32_t a0, a1, a2, pad;
-};
-
-const float kTheta = 10000.0f;
-
-std::vector<float> refFluxRope(const std::vector<float>& x, const PC_flux& p, uint32_t tokens) {
+std::vector<float> refFluxRope(const std::vector<float>& x, const PC_axis& p, uint32_t tokens) {
     std::vector<float> o = x;
     const uint32_t pairs = p.hd / 2u;
-    const uint32_t half0 = p.a0 / 2u;
-    const uint32_t half01 = half0 + p.a1 / 2u;
     for (uint32_t t = 0; t < tokens; ++t)
         for (uint32_t h = 0; h < p.heads; ++h)
             for (uint32_t q = 0; q < pairs; ++q) {
-                float angle = 0.0f;
-                if (q >= half0 && q < half01) {
-                    const uint32_t j = q - half0;
-                    const float freq = std::pow(kTheta, -2.0f * (float)j / (float)p.a1);
-                    angle = (float)(t / p.gridW) * freq;
-                } else if (q >= half01) {
-                    const uint32_t j = q - half01;
-                    const float freq = std::pow(kTheta, -2.0f * (float)j / (float)p.a2);
-                    angle = (float)(t % p.gridW) * freq;
-                } else {
-                    continue;
-                }
+                uint32_t axis, j, fd;
+                axisOf(q, p, axis, j, fd);
+                if (j >= fd) continue;
+                // grid position: axis 0 is position 0 (rotation by zero), 1 is the row, 2 the column
+                const float pos = axis == 0u ? 0.0f
+                                : (axis == 1u ? (float)(t / p.gridW) : (float)(t % p.gridW));
+                const float freq = 1.0f / std::pow(p.base, (float)j / (float)fd);
+                const float angle = pos * freq;
                 const float c = std::cos(angle), s = std::sin(angle);
                 const size_t base = (size_t)t * (p.heads * p.hd) + (size_t)h * p.hd + q * 2u;
                 const float x0 = x[base], x1 = x[base + 1u];
@@ -260,23 +254,27 @@ int main(int argc, char** argv) {
 
     // ---- spdit_rope: in-place q+k, adjacent pairing, 3 axes from a coordinate array ----
     {
-        PC_spdit p{};
-        p.n = 4;
+        const uint32_t tokens = 4;
+        PC_axis p{};
         p.heads = 2;
         p.hd = 8;
-        p.freqDim = 2;
-        p.dim = 3;  // 3 axes * 2 pairs = 6 <= hd/2 = 4? no: pairs=4, so axis 2 is only reached
+        p.nBuf = 2;
+        p.posMode = 0;  // coordinates
+        const uint32_t fd = 2;
+        p.off1 = fd;
+        p.off2 = 2u * fd;
+        p.fd0 = p.fd1 = p.fd2 = fd;
         p.base = 10000.0f;
-        // pairs = 4, freqDim 2 -> axes 0,1 are covered and axis 2 is never reached. That is the
-        // real Direct3D-V3 shape (hd 96, freqDim 16, dim 3), just scaled down; keep dim=3 so the
-        // `axis >= dim` guard is exercised on the same code path.
+        p.n = tokens * p.heads * (p.hd / 2u);
+        // pairs = 4 with fd 2 covers axes 0 and 1; axis 2 is never reached, which is also true of
+        // the real Direct3D-V3 shape (hd 96, fd 16, three axes = 48 pairs exactly).
 
-        const size_t n = (size_t)p.n * p.heads * p.hd;
+        const size_t n = (size_t)tokens * p.heads * p.hd;
         std::vector<float> q(n), k(n);
         for (auto& v : q) v = dist(rng);
         for (auto& v : k) v = dist(rng);
-        std::vector<uint32_t> coords((size_t)p.n * 4);
-        for (uint32_t i = 0; i < p.n; ++i) {
+        std::vector<uint32_t> coords((size_t)tokens * 4);
+        for (uint32_t i = 0; i < tokens; ++i) {
             coords[(size_t)i * 4 + 0] = 0;
             coords[(size_t)i * 4 + 1] = 3 + i;      // x
             coords[(size_t)i * 4 + 2] = 5 + 2 * i;  // y
@@ -294,7 +292,7 @@ int main(int argc, char** argv) {
         eng.uploadNow(aC, coords.data(), cb);
 
         eng.beginStep();
-        eng.dispatch("spdit_rope", {aQ, aK, aC}, &p, ceilDiv(p.n * p.heads * (p.hd / 2u), 256));
+        eng.dispatch("rope_axis", {aQ, aK, aC}, &p, ceilDiv(p.n, 256));
         eng.endStep();
         eng.waitStep();
 
@@ -302,24 +300,29 @@ int main(int argc, char** argv) {
         eng.downloadNow(aQ, gotQ.data(), nb);
         eng.downloadNow(aK, gotK.data(), nb);
         std::vector<float> refQ = q, refK = k;
-        refSpditRope(refQ, refK, coords, p);
-        check("spdit_rope n4 H2 hd8 freq2 axes3 (q)", gotQ, refQ);
-        check("spdit_rope n4 H2 hd8 freq2 axes3 (k)", gotK, refK);
+        refSpditRope(refQ, refK, coords, p, tokens);
+        check("rope_axis coords n4 H2 hd8 fd2 nBuf2 (q)", gotQ, refQ);
+        check("rope_axis coords n4 H2 hd8 fd2 nBuf2 (k)", gotK, refK);
         arena.destroy();
     }
 
     // ---- flux_rope: in-place single buffer, adjacent pairing, grid position, axis 0 skipped ----
     {
-        PC_flux p{};
+        const uint32_t tokens = 12;  // 4 grid rows of 3
+        PC_axis p{};
         p.hd = 8;
         p.heads = 2;
         p.gridW = 3;
-        const uint32_t tokens = 12;  // 4 grid rows of 3
+        p.nBuf = 1;
+        p.posMode = 1;  // grid
         p.n = tokens * p.heads * (p.hd / 2u);
-        p.a0 = 2;  // axis 0: 1 pair, position 0 -> untouched
-        p.a1 = 4;  // axis 1: 2 pairs, row
-        p.a2 = 2;  // axis 2: 1 pair, column
-        // 1 + 2 + 1 = 4 = hd/2, so every pair is accounted for
+        // axis widths 2/4/2 dims -> 1/2/1 pairs, which is 4 = hd/2 so every pair is covered
+        p.off1 = 1;
+        p.off2 = 3;
+        p.fd0 = 1;
+        p.fd1 = 2;
+        p.fd2 = 1;
+        p.base = 10000.0f;
 
         const size_t n = (size_t)tokens * p.heads * p.hd;
         std::vector<float> x(n);
@@ -334,13 +337,14 @@ int main(int argc, char** argv) {
         eng.uploadNow(aO, x.data(), xb);
 
         eng.beginStep();
-        eng.dispatch("flux_rope", {aX}, &p, ceilDiv(p.n * p.heads * (p.hd / 2u), 256));
+        // grid mode never reads AUX, but the kernel declares three bindings so one must be supplied
+        eng.dispatch("rope_axis", {aX, aO, aO}, &p, ceilDiv(p.n, 256));
         eng.endStep();
         eng.waitStep();
 
         std::vector<float> got(n);
         eng.downloadNow(aX, got.data(), xb);
-        check("flux_rope n12 H2 hd8 grid3 a0/1/2=2/4/2", got, refFluxRope(x, p, tokens));
+        check("rope_axis grid n12 H2 hd8 grid3 fd1/2/1", got, refFluxRope(x, p, tokens));
         arena.destroy();
     }
 

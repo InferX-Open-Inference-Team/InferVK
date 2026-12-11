@@ -1,0 +1,72 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 SegmentationFish
+// InferVK - see LICENSE at the repository root. No warranty.
+// Multi-axis rotary embedding for the diffusion DiTs: adjacent pairing, applied in place.
+//
+// The two callers look different but are the same operator once the axis layout is expressed in
+// *pairs* rather than dims:
+//   Direct3D-V3  three equal axes, positions read from coords[token][axis]
+//   Flux / SD3   three axes of widths a0/a1/a2, positions from the token's grid row and column,
+//                with axis 0 carrying position 0 and therefore rotating by zero
+// Flux writes its frequency as theta^(-2j/a1), which is base^(-j/(a1/2)) - exactly the form
+// below with the axis width in pairs. That identity is what lets one kernel cover both.
+//
+// The head is split into three runs of fd0/fd1/fd2 pairs starting at pair 0/off1/off2. A pair
+// that falls past the last run is left alone, which is how a model that rotates only part of the
+// head is expressed.
+layout(local_size_x = 256) in;
+layout(binding = 0) buffer Q { float q[]; };
+layout(binding = 1) buffer K { float k[]; };
+layout(binding = 2) readonly buffer AUX { uint aux[]; };
+layout(push_constant) uniform PC {
+    uint n;        // invocation count: tokens * heads * (hd/2)
+    uint heads;
+    uint hd;
+    uint nBuf;     // 1 = rotate q only, 2 = rotate the q and k pair
+    uint posMode;  // 0 = aux[token*4 + axis + 1], 1 = grid (axis0 -> 0, axis1 -> row, axis2 -> col)
+    uint gridW;
+    uint off1;     // first pair index of axis 1
+    uint off2;     // first pair index of axis 2
+    uint fd0;      // pairs per axis
+    uint fd1;
+    uint fd2;
+    float base;
+} pc;
+
+void rotateAt(uint a, float c, float s, bool both) {
+    float x = q[a], y = q[a + 1u];
+    q[a] = x * c - y * s;
+    q[a + 1u] = x * s + y * c;
+    if (both) {
+        x = k[a]; y = k[a + 1u];
+        k[a] = x * c - y * s;
+        k[a + 1u] = x * s + y * c;
+    }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    uint pairs = pc.hd / 2u;
+    uint p = i % pairs;
+    uint t = i / (pairs * pc.heads);
+    uint h = (i / pairs) % pc.heads;
+
+    uint axis, j, fd;
+    if (p >= pc.off2)      { axis = 2u; j = p - pc.off2; fd = pc.fd2; }
+    else if (p >= pc.off1) { axis = 1u; j = p - pc.off1; fd = pc.fd1; }
+    else                   { axis = 0u; j = p;           fd = pc.fd0; }
+    if (j >= fd) return;  // tail pairs past the last axis: no rotation
+
+    float pos;
+    if (pc.posMode == 0u) {
+        pos = float(aux[t * 4u + axis + 1u]);
+    } else {
+        pos = axis == 0u ? 0.0 : (axis == 1u ? float(t / pc.gridW) : float(t % pc.gridW));
+    }
+
+    float angle = pos * (1.0 / pow(pc.base, float(j) / float(fd)));
+    uint base = (t * pc.heads + h) * pc.hd + p * 2u;
+    rotateAt(base, cos(angle), sin(angle), pc.nBuf == 2u);
+}

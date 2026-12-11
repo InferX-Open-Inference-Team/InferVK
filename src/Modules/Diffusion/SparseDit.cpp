@@ -471,12 +471,14 @@ BufRef attention(const BufRef& q, const BufRef& k, const BufRef& v, uint32_t B, 
 
 void applyRope(const BufRef& q, const BufRef& k, const BufRef& coords, uint32_t tokens, uint32_t heads,
                uint32_t headDim) {
+    // three equal axes, positions from the coordinate array
+    const uint32_t fd = headDim / 6u;
     struct {
-        uint32_t n, heads, hd, freqDim, dim;
+        uint32_t n, heads, hd, nBuf, posMode, gridW, off1, off2, fd0, fd1, fd2;
         float base;
-        uint32_t pad;
-    } pc{tokens, heads, headDim, headDim / 6u, 3u, 10000.0f, 0};
-    disp("spdit_rope", {q, k, coords}, &pc, ceilDiv((uint64_t)tokens * heads * (headDim / 2u), 256));
+    } pc{tokens * heads * (headDim / 2u), heads, headDim, 2u, 0u, 0u,
+         fd, 2u * fd, fd, fd, fd, 10000.0f};
+    disp("rope_axis", {q, k, coords}, &pc, ceilDiv((uint64_t)tokens * heads * (headDim / 2u), 256));
 }
 
 // Direct3D-V3 packs six adaLN outputs per patch: (shift, scale, gate) for the attention half and

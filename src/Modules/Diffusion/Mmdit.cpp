@@ -1400,13 +1400,17 @@ BufRef ditForward(const DitCfg& c, Slot& slot, Slot& misc, const BufRef& imgIn, 
         qT = rmsNorm(qT, slotF(slot, p + "txt_attn.norm.query_norm.scale"), B * Tc * heads, hd, 1e-6f);
         kT = rmsNorm(kT, slotF(slot, p + "txt_attn.norm.key_norm.scale"), B * Tc * heads, hd, 1e-6f);
         for (uint32_t bb = 0; bb < B; bb++) {
+            // three axes of widths ax0/ax1/ax2 in dims; axis 0 carries position 0 so it rotates by
+            // zero, which is why the grid position source leaves axis 0 untouched
+            const uint32_t h0 = (uint32_t)c.ax0 / 2u, h1 = (uint32_t)c.ax1 / 2u, h2 = (uint32_t)c.ax2 / 2u;
             struct {
-                uint32_t n, heads, hd, gridW, a0, a1, a2, pad;
-            } rp{T * heads * hd / 2, heads, hd, gridW, (uint32_t)c.ax0, (uint32_t)c.ax1, (uint32_t)c.ax2, 0};
+                uint32_t n, heads, hd, nBuf, posMode, gridW, off1, off2, fd0, fd1, fd2;
+                float base;
+            } rp{T * heads * hd / 2, heads, hd, 1u, 1u, gridW, h0, h0 + h1, h0, h1, h2, 10000.0f};
             BufRef qv = viewBytes(qI, (uint64_t)bb * T * d * 4);
             BufRef kv = viewBytes(kI, (uint64_t)bb * T * d * 4);
-            disp("flux_rope", {qv}, &rp, ceilDiv(rp.n, 256));
-            disp("flux_rope", {kv}, &rp, ceilDiv(rp.n, 256));
+            disp("rope_axis", {qv, kv}, &rp, ceilDiv(rp.n, 256));
+            disp("rope_axis", {kv, qv}, &rp, ceilDiv(rp.n, 256));
         }
         // joint layout is [B][img T rows][txt Tc rows], so the batch stride is TT*d
         BufRef qall = allocF((uint64_t)B * TT * d);
@@ -1604,13 +1608,15 @@ BufRef ditForward(const DitCfg& c, Slot& slot, Slot& misc, const BufRef& imgIn, 
         BufRef qn = rmsNorm(q, slotF(slot, p + "norm.query_norm.scale"), B * TT * heads, hd, 1e-6f);
         BufRef kn = rmsNorm(k, slotF(slot, p + "norm.key_norm.scale"), B * TT * heads, hd, 1e-6f);
         for (uint32_t bb = 0; bb < B; bb++) {
+            const uint32_t h0 = (uint32_t)c.ax0 / 2u, h1 = (uint32_t)c.ax1 / 2u, h2 = (uint32_t)c.ax2 / 2u;
             struct {
-                uint32_t n, heads, hd, gridW, a0, a1, a2, pad;
-            } rp{T * heads * hd / 2, heads, hd, gridW, (uint32_t)c.ax0, (uint32_t)c.ax1, (uint32_t)c.ax2, 0};
+                uint32_t n, heads, hd, nBuf, posMode, gridW, off1, off2, fd0, fd1, fd2;
+                float base;
+            } rp{T * heads * hd / 2, heads, hd, 1u, 1u, gridW, h0, h0 + h1, h0, h1, h2, 10000.0f};
             BufRef qv = viewBytes(qn, (uint64_t)bb * TT * d * 4);
             BufRef kv = viewBytes(kn, (uint64_t)bb * TT * d * 4);
-            disp("flux_rope", {qv}, &rp, ceilDiv(rp.n, 256));
-            disp("flux_rope", {kv}, &rp, ceilDiv(rp.n, 256));
+            disp("rope_axis", {qv, kv}, &rp, ceilDiv(rp.n, 256));
+            disp("rope_axis", {kv, qv}, &rp, ceilDiv(rp.n, 256));
         }
         BufRef a = attention(qn, kn, v, B, TT, TT, d, heads, nullptr, 0);
         BufRef gm = gelu(mlp, (uint64_t)B * TT * (uint64_t)(4 * d));
