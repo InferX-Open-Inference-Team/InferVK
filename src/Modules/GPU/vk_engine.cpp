@@ -126,6 +126,8 @@ static const KernelDef KERNELS[] = {
     {"im2col_s2", 2, 32, 0x2},  // C,H,W,OH,OW,off at +20, then row0/rows for banded dispatch
     {"im2col_nd", 2, 80, 0x2},    // general N-D: C,D,H,W | K | S | P | dil | O | B
     {"zero_insert", 2, 48, 0x2},  // stride scatter used to build conv_transpose
+    {"grid_sample_2d", 3, 32, 0x4},  // C,H,W | OH,OW | B | alignCorners | padMode
+    {"grid_sample_3d", 3, 40, 0x4},  // C,D,H,W | OD,OH,OW | B | alignCorners | padMode
     {"layernorm_fwd", 4, 16, 0x8},
     {"causal_mask", 1, 12, 0x1},
     {"groupnorm", 4, 20, 0x8},

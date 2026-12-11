@@ -66,6 +66,8 @@ add2.spv add2.comp
 im2col_s2.spv im2col_s2.comp
 im2col_nd.spv im2col_nd.comp
 zero_insert.spv zero_insert.comp
+grid_sample_2d.spv grid_sample_2d.comp
+grid_sample_3d.spv grid_sample_3d.comp
 layernorm_fwd.spv layernorm_fwd.comp
 causal_mask.spv causal_mask.comp
 gemm_nt_q4k.spv gemm_nt_q4k.comp

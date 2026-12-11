@@ -1,0 +1,87 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 SegmentationFish
+// sdvk - see LICENSE at the repository root. No warranty.
+//
+// 3D grid sampling (trilinear), PyTorch F.grid_sample semantics.
+//
+//   in   : [B][C][D][H][W]
+//   grid : [B][OD][OH][OW][3]  normalized to [-1,1],
+//          grid[...,0]=x (width), grid[...,1]=y (height), grid[...,2]=z (depth)
+//   out  : [B][C][OD][OH][OW]
+//
+// padMode 0 = zeros  (each out-of-range corner contributes 0)
+// padMode 1 = border (coordinate clamped, then corners clamped to the edge)
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer IN { float inx[]; };
+layout(binding = 1) readonly buffer GRID { float grid[]; };
+layout(binding = 2) writeonly buffer OUT { float outx[]; };
+
+layout(push_constant) uniform PC {
+    uint C, D, H, W;
+    uint OD, OH, OW;
+    uint B;
+    uint alignCorners;
+    uint padMode;
+} pc;
+
+float fetch(uint b, uint c, int x, int y, int z) {
+    if (x < 0 || y < 0 || z < 0 || x >= int(pc.W) || y >= int(pc.H) || z >= int(pc.D)) return 0.0;
+    return inx[(((b * pc.C + c) * pc.D + uint(z)) * pc.H + uint(y)) * pc.W + uint(x)];
+}
+
+void main() {
+    uint OP = pc.OD * pc.OH * pc.OW;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.B * pc.C * OP) return;
+
+    uint ow = i % pc.OW;
+    uint t = i / pc.OW;
+    uint oh = t % pc.OH;
+    t /= pc.OH;
+    uint od = t % pc.OD;
+    t /= pc.OD;
+    uint c = t % pc.C;
+    uint b = t / pc.C;
+
+    uint g = (((b * pc.OD + od) * pc.OH + oh) * pc.OW + ow) * 3u;
+    float gx = grid[g], gy = grid[g + 1u], gz = grid[g + 2u];
+
+    float fx, fy, fz;
+    if (pc.alignCorners != 0u) {
+        fx = (gx + 1.0) * 0.5 * float(pc.W - 1u);
+        fy = (gy + 1.0) * 0.5 * float(pc.H - 1u);
+        fz = (gz + 1.0) * 0.5 * float(pc.D - 1u);
+    } else {
+        fx = ((gx + 1.0) * float(pc.W) - 1.0) * 0.5;
+        fy = ((gy + 1.0) * float(pc.H) - 1.0) * 0.5;
+        fz = ((gz + 1.0) * float(pc.D) - 1.0) * 0.5;
+    }
+
+    // See grid_sample_2d: clamp the coordinate before flooring, leave corners unclamped.
+    if (pc.padMode == 1u) {
+        fx = clamp(fx, 0.0, float(pc.W - 1u));
+        fy = clamp(fy, 0.0, float(pc.H - 1u));
+        fz = clamp(fz, 0.0, float(pc.D - 1u));
+    }
+
+    int x0 = int(floor(fx)), y0 = int(floor(fy)), z0 = int(floor(fz));
+    int x1 = x0 + 1, y1 = y0 + 1, z1 = z0 + 1;
+    float wx = fx - float(x0), wy = fy - float(y0), wz = fz - float(z0);
+
+    float acc = 0.0;
+    for (int dz = 0; dz < 2; ++dz) {
+        int z = dz == 0 ? z0 : z1;
+        float wz_ = dz == 0 ? (1.0 - wz) : wz;
+        for (int dy = 0; dy < 2; ++dy) {
+            int y = dy == 0 ? y0 : y1;
+            float wy_ = dy == 0 ? (1.0 - wy) : wy;
+            for (int dx = 0; dx < 2; ++dx) {
+                int x = dx == 0 ? x0 : x1;
+                float wx_ = dx == 0 ? (1.0 - wx) : wx;
+                acc += fetch(b, c, x, y, z) * wx_ * wy_ * wz_;
+            }
+        }
+    }
+    outx[i] = acc;
+}

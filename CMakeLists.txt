@@ -187,6 +187,10 @@ target_link_libraries(fused_attn_test PRIVATE infervkcore)
 add_executable(gemm_q8_bench tests/gemm_q8_bench.cpp)
 target_link_libraries(gemm_q8_bench PRIVATE infervkcore)
 
+# ---- grid_sample 2D/3D operator check ----
+add_executable(grid_sample_test tests/grid_sample_test.cpp)
+target_link_libraries(grid_sample_test PRIVATE infervkcore)
+
 # ---- general N-D im2col / zero_insert (conv + conv_transpose) operator check ----
 add_executable(im2col_test tests/im2col_test.cpp)
 target_link_libraries(im2col_test PRIVATE infervkcore)
