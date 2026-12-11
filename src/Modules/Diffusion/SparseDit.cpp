@@ -269,6 +269,17 @@ void capture(const char* tag, const BufRef& b, size_t n) {
     gDumps.push_back({tag, c, keep});
 }
 
+std::string gDumpDir;
+std::vector<DumpEntry> gFullDumps;
+
+// Deferred full-precision dump of a whole tensor to <dir>/<tag>.bin (raw f32 LE).
+void captureFull(const char* tag, const BufRef& b, size_t n) {
+    if (!gDbgSpdit || gDumpDir.empty() || !n) return;
+    BufRef c = allocS(n * 4);
+    G.eng.copyBuf(c, BufRef{b.buf, b.offset, n * 4});
+    gFullDumps.push_back({tag, c, n});
+}
+
 void disp(const char* kernel, const std::vector<BufRef>& bufs, const void* push, uint32_t gx, uint32_t gy = 1,
           uint32_t gz = 1) {
     G.eng.dispatch(kernel, bufs, push, gx, gy, gz);
@@ -434,6 +445,10 @@ BufRef attention(const BufRef& q, const BufRef& k, const BufRef& v, uint32_t B, 
         packHeads(vp, v, B, Tk, C, heads, h0, hc, 1.0f);
         BufRef S = allocF((uint64_t)B * hc * Tq * Tk);
         gemmNt(qp, kp, S, Tq, Tk, hd, B * hc, Tq * hd, Tk * hd, Tq * Tk);
+        if (gDbgSpdit && Tk > 500 && h0 == 0) {
+            capture("S300", S, 16);
+            captureFull("S_r0", S, Tk);
+        }
         if (gDbgSpdit && Tq == 3 && Tk == 3 && h0 == 0) {
             capture("att_qp", qp, (size_t)B * hc * Tq * hd);
             capture("att_kp", kp, (size_t)B * hc * Tk * hd);
@@ -923,6 +938,8 @@ ForwardResult forward(const Config& cfg, const std::string& weightsPath, const s
     try {
         gDumps.clear();
         gUIntDumps.clear();
+        gFullDumps.clear();
+        if (const char* dd = std::getenv("INFERVK_SPDIT_DUMP_DIR")) gDumpDir = dd;
         std::string err;
         if (!ensureGpu(err)) {
             r.error = err;
@@ -1025,13 +1042,18 @@ ForwardResult forward(const Config& cfg, const std::string& weightsPath, const s
             BufRef cur = s;
             if (skip) {
                 BufRef cat = allocF((uint64_t)tokens * hidden * 2);
-                copyNd(viewBytes(cat, 0), skipStore[--skipTop], hidden, 1, tokens, 1, 1, hidden, hidden, 0, 1,
+                // cat is [tokens][2*hidden]; the per-token destination stride is 2*hidden.
+                copyNd(viewBytes(cat, 0), skipStore[--skipTop], hidden, 1, tokens, 1, 1, hidden, 2 * hidden, 0, 1,
                        hidden, hidden, 0);
-                copyNd(viewBytes(cat, (uint64_t)hidden * 4), cur, hidden, 1, tokens, 1, 1, hidden, hidden, 0, 1,
+                copyNd(viewBytes(cat, (uint64_t)hidden * 4), cur, hidden, 1, tokens, 1, 1, hidden, 2 * hidden, 0, 1,
                        hidden, hidden, 0);
                 cur = linearSlot(block, cat, p + "skip_linear", tokens);
                 cur = layerNormAffine(cur, slotF(block, p + "skip_norm.weight"),
                                       slotF(block, p + "skip_norm.bias"), tokens, hidden);
+                if (gDbgSpdit && layer == 9) {
+                    captureFull("skipcat_b9", cat, (size_t)tokens * hidden * 2);
+                    captureFull("skipout_b9", cur, (size_t)tokens * hidden);
+                }
             }
 
             BufRef cAct = silu(c, hidden);
@@ -1076,11 +1098,31 @@ ForwardResult forward(const Config& cfg, const std::string& weightsPath, const s
             BufRef cq = linearSlot(block, xn, p + "attn2.to_q", tokens);
             BufRef ck = linearSlot(block, condBuf, p + "attn2.to_k", cTokens);
             BufRef cv = linearSlot(block, condBuf, p + "attn2.to_v", cTokens);
+            if (gDbgSpdit) {
+                capture("cq", cq, (size_t)tokens * hidden);
+                capture("ck", ck, (size_t)cTokens * hidden);
+                capture("cv", cv, (size_t)cTokens * hidden);
+                if (layer == 0) {
+                    captureFull("cq_b0", cq, (size_t)tokens * hidden);
+                    captureFull("ck_b0", ck, (size_t)cTokens * hidden);
+                    captureFull("cv_b0", cv, (size_t)cTokens * hidden);
+                }
+            }
             cq = rmsNorm(cq, slotF(block, p + "attn2.q_norm.weight"), tokens * heads, headDim);
             ck = rmsNorm(ck, slotF(block, p + "attn2.k_norm.weight"), cTokens * heads, headDim);
+            if (gDbgSpdit) {
+                capture("cqn", cq, (size_t)tokens * hidden);
+                capture("ckn", ck, (size_t)cTokens * hidden);
+                if (layer == 0) {
+                    captureFull("cqn_b0", cq, (size_t)tokens * hidden);
+                    captureFull("ckn_b0", ck, (size_t)cTokens * hidden);
+                }
+            }
             BufRef cross = attention(cq, ck, cv, 1, tokens, cTokens, hidden, heads);
+            if (gDbgSpdit && layer == 0) captureFull("cctx_b0", cross, (size_t)tokens * hidden);
             cross = linearSlot(block, cross, p + "attn2.out_proj", tokens);
             capture("cross", cross, (size_t)tokens * hidden);
+            if (gDbgSpdit && layer == 0) captureFull("cross_b0", cross, (size_t)tokens * hidden);
             add2Into(cur, cross, (uint64_t)tokens * hidden);
 
             xn = layerNormAffine(cur, slotF(block, p + "norm3.weight"), slotF(block, p + "norm3.bias"), tokens,
@@ -1101,6 +1143,7 @@ ForwardResult forward(const Config& cfg, const std::string& weightsPath, const s
             s = sPool[nxt];
             sIdx = nxt;
             capture("block_end", s, (size_t)tokens * hidden);
+            if (gDbgSpdit) captureFull(("block_end_b" + std::to_string(layer)).c_str(), s, (size_t)tokens * hidden);
             rewind(mark);
         }
 
@@ -1183,6 +1226,18 @@ ForwardResult forward(const Config& cfg, const std::string& weightsPath, const s
                 std::printf("%-16s", d.name.c_str());
                 for (uint32_t u : v) std::printf(" %u", u);
                 std::printf("\n");
+            }
+            for (const auto& d : gFullDumps) {
+                std::vector<float> v(d.n);
+                G.eng.downloadNow(d.buf, v.data(), d.n * 4);
+                std::string path = gDumpDir + "/" + d.name + ".bin";
+                if (FILE* f = std::fopen(path.c_str(), "wb")) {
+                    std::fwrite(v.data(), 4, v.size(), f);
+                    std::fclose(f);
+                    std::printf("wrote %s (%zu floats)\n", path.c_str(), v.size());
+                } else {
+                    std::printf("FAILED to write %s\n", path.c_str());
+                }
             }
         }
         for (float& f : sdfOut) f = std::max(-1.0f, std::min(1.0f, f));

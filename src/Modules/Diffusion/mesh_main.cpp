@@ -121,6 +121,7 @@ struct SpditOpts {
     int maxTokens = 150000;
     int imageSize = 512;
     float guidance = 1.0f, cfgLo = 0.0f, cfgHi = 1.0f, t = 0.0f;
+    float mcThreshold = 0.1f;
     unsigned seed = 2026;
     bool dryRun = false;
     bool check = false;
@@ -128,7 +129,7 @@ struct SpditOpts {
 
 // Runs the Direct3D-V3 denoiser and returns the per-token patch SDF. Returns 0 on success,
 // 1 on error (already printed), 2 when a --dry-run finished the feasibility report.
-static int runSpdit(const SpditOpts& o, const std::string& coordsPath, int& res, int& patch,
+static int runSpdit(SpditOpts& o, const std::string& coordsPath, int& res, int& patch,
                     std::vector<float>& sparse, std::vector<int32_t>& coords, int& tokens) {
     ofc::spdit::Config cfg;
     std::string err;
@@ -161,6 +162,8 @@ static int runSpdit(const SpditOpts& o, const std::string& coordsPath, int& res,
         std::printf("note: patch side %d taken from the config (was %d)\n", cfg.patch, patch);
         patch = cfg.patch;
     }
+    // Direct3D-V3 extracts at mc_threshold; report it so the caller can use it when --iso is absent.
+    o.mcThreshold = cfg.mcThreshold;
     if (res <= 0) res = cfg.resolution;
     if (res <= 0) { std::printf("error: no resolution in the config, pass --res\n"); return 1; }
     if (res % patch) { std::printf("error: res must be a multiple of patch\n"); return 1; }
@@ -284,6 +287,7 @@ int main(int argc, char** argv) {
     bool spdit = false, weld = true;
     int res = 0, patch = 8;
     float iso = 0.0f, spacing = 1.0f;
+    bool isoSet = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto val = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : std::string(); };
@@ -293,7 +297,7 @@ int main(int argc, char** argv) {
         else if (a == "--coords") coordsPath = val();
         else if (a == "--patch") patch = std::atoi(val().c_str());
         else if (a == "--res") res = std::atoi(val().c_str());
-        else if (a == "--iso") iso = std::strtof(val().c_str(), nullptr);
+        else if (a == "--iso") { iso = std::strtof(val().c_str(), nullptr); isoSet = true; }
         else if (a == "--spacing") spacing = std::strtof(val().c_str(), nullptr);
         else if (a == "--out") outPath = val();
         else if (a == "--ply") plyPath = val();
@@ -466,6 +470,10 @@ int main(int argc, char** argv) {
     if (spdit) {
         const int rc = runSpdit(so, coordsPath, res, patch, sparse, coords, tokens);
         if (rc != 0) return rc == 2 ? 0 : 1;
+        if (!isoSet) {
+            iso = so.mcThreshold;
+            std::printf("note: iso level taken from the config (%.3f); pass --iso to override\n", (double)iso);
+        }
     }
     if (!synth.empty()) {
         std::printf("synthesizing %s SDF at %d^3 ...\n", synth.c_str(), res);
