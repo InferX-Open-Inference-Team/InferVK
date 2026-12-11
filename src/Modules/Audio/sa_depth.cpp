@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 #include "SaDepth.hpp"
@@ -239,7 +239,7 @@ bool SaDepth::decodeFrame(const std::vector<float>& lmHidden, int semantic, uint
                 uint32_t rows, d;
                 float eps;
             } rp{(uint32_t)S, (uint32_t)H, 1e-6f};
-            G.eng.dispatch("sa_rmsnorm", {m->x, L.n1, m->xn}, &rp, (uint32_t)S, 1, 1);
+            G.eng.dispatch("rmsnorm_fwd", {m->x, L.n1, m->xn}, &rp, (uint32_t)S, 1, 1);
             gemmQ8(m->xn, L.q.q, m->qb, L.q.s, (uint32_t)S, (uint32_t)H, (uint32_t)H);
             gemmQ8(m->xn, L.k.q, m->kb, L.k.s, (uint32_t)S, (uint32_t)H, (uint32_t)H);
             gemmQ8(m->xn, L.v.q, m->vb, L.v.s, (uint32_t)S, (uint32_t)H, (uint32_t)H);
@@ -275,7 +275,7 @@ bool SaDepth::decodeFrame(const std::vector<float>& lmHidden, int semantic, uint
                 G.eng.dispatch("add2", {m->x, m->x, m->xn}, &ap, (uint32_t)(((uint64_t)S * H + 255) / 256),
                                1, 1);
             }
-            G.eng.dispatch("sa_rmsnorm", {m->x, L.n2, m->xn}, &rp, (uint32_t)S, 1, 1);
+            G.eng.dispatch("rmsnorm_fwd", {m->x, L.n2, m->xn}, &rp, (uint32_t)S, 1, 1);
             // rows are [value | gate] interleaved, so both projections write with ldc = 2*FF
             {
                 PushGemm pu{(uint32_t)S, (uint32_t)FF, (uint32_t)H, 0, 0, 0, 0, 1, 0, 0,
@@ -293,9 +293,9 @@ bool SaDepth::decodeFrame(const std::vector<float>& lmHidden, int semantic, uint
                                 L.gate.s},
                                &pg, ((uint32_t)FF + 63) / 64, ((uint32_t)S + 63) / 64, 1);
                 struct {
-                    uint32_t rows, half_;
-                } sg{(uint32_t)S, (uint32_t)FF};
-                G.eng.dispatch("sa_swiglu",
+                    uint32_t rows, half_, mode;
+                } sg{(uint32_t)S, (uint32_t)FF, 1u};
+                G.eng.dispatch("glu",
                                {BufRef{m->gateUp.buf, m->gateUp.offset, (uint64_t)S * 2 * FF * 4},
                                 BufRef{m->ff.buf, m->ff.offset, (uint64_t)S * FF * 4}},
                                &sg, (uint32_t)((S * FF + 255) / 256), 1, 1);
@@ -315,7 +315,7 @@ bool SaDepth::decodeFrame(const std::vector<float>& lmHidden, int semantic, uint
                 uint32_t rows, d;
                 float eps;
             } rp{(uint32_t)S, (uint32_t)H, 1e-6f};
-            G.eng.dispatch("sa_rmsnorm", {m->x, m->normW, m->xn}, &rp, (uint32_t)S, 1, 1);
+            G.eng.dispatch("rmsnorm_fwd", {m->x, m->normW, m->xn}, &rp, (uint32_t)S, 1, 1);
             BufRef last = BufRef{m->xn.buf, m->xn.offset + (uint64_t)(S - 1) * H * 4, (uint64_t)H * 4};
             gemmQ8(last, m->heads[(size_t)step].q, m->logits, m->heads[(size_t)step].s, 1,
                    (uint32_t)kDepthVocab, (uint32_t)H);

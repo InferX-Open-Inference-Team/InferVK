@@ -334,8 +334,7 @@ BufRef rmsNorm(const BufRef& x, const BufRef& w, uint32_t rows, uint32_t d, floa
     struct {
         uint32_t rows, d;
         float eps;
-        uint32_t pad;
-    } pc{rows, d, eps, 0};
+    } pc{rows, d, eps};
     BufRef out = allocF((uint64_t)rows * d);
     disp("rmsnorm_fwd", {x, w, out}, &pc, rows);
     return out;
@@ -383,9 +382,8 @@ void biasAdd(const BufRef& y, const BufRef& b, uint32_t rows, uint32_t d) {
 BufRef modulate(const BufRef& x, const BufRef& scale, const BufRef& shift, uint32_t rows, uint32_t d, uint32_t mode) {
     struct {
         uint32_t n, d, rowsPerBatch, mode;
-        float gscale;
-        uint32_t bs, pad0, pad1;
-    } pc{rows * d, d, rows, mode, 1.0f, d, 0, 0};
+        uint32_t offS, bs, offB, pad;
+    } pc{rows * d, d, rows, mode, 0u, d, 0u, 0u};
     BufRef out = allocF((uint64_t)rows * d);
     disp("modulate", {x, scale, shift, out}, &pc, ceilDiv((uint64_t)rows * d, 256));
     return out;
@@ -481,12 +479,21 @@ void applyRope(const BufRef& q, const BufRef& k, const BufRef& coords, uint32_t 
     disp("spdit_rope", {q, k, coords}, &pc, ceilDiv((uint64_t)tokens * heads * (headDim / 2u), 256));
 }
 
+// Direct3D-V3 packs six adaLN outputs per patch: (shift, scale, gate) for the attention half and
+// again for the MLP half. mode selects which of those this call consumes; the group index is not
+// the mode number because the gates sit at 2 and 5, not 1 and 3.
 void pixelModulate(const BufRef& x, const BufRef& mod, BufRef out, uint32_t tokens, uint32_t patches,
                    uint32_t channels, uint32_t mode) {
+    const uint32_t gate = (mode == 1u) ? 2u : 5u;
+    const uint32_t sGrp = (mode == 2u) ? 4u : 1u;
+    const uint32_t bGrp = (mode == 2u) ? 3u : 0u;
+    const bool gated = (mode == 1u || mode == 3u);
     struct {
-        uint32_t n, patches, channels, mode;
-    } pc{tokens * patches * channels, patches, channels, mode};
-    disp("spdit_pixel_mod", {x, mod, out}, &pc, ceilDiv((uint64_t)tokens * patches * channels, 256));
+        uint32_t n, d, rowsPerBatch, mode;
+        uint32_t offS, bs, offB, pad;
+    } pc{tokens * patches * channels, channels, 1u, gated ? 1u : 0u,
+         (gated ? gate : sGrp) * channels, 6u * channels, bGrp * channels, 0u};
+    disp("modulate", {x, mod, mod, out}, &pc, ceilDiv((uint64_t)tokens * patches * channels, 256));
 }
 
 BufRef pixelModulate(const BufRef& x, const BufRef& mod, uint32_t tokens, uint32_t patches, uint32_t channels,

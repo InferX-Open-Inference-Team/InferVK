@@ -82,15 +82,13 @@ softmax_strided.spv softmax_strided.comp
 add_scaled.spv add_scaled.comp
 moe_route.spv moe_route.comp
 lm_mask.spv lm_mask.comp
-lm_geglu.spv lm_geglu.comp
+glu.spv glu.comp
 sa_im2col1d.spv sa_im2col1d.comp
 sa_col2im1d.spv sa_col2im1d.comp
 sa_snake.spv sa_snake.comp
 sa_rope.spv sa_rope.comp
-sa_swiglu.spv sa_swiglu.comp
 sa_scale.spv sa_scale.comp
 sa_bias_col.spv sa_bias_col.comp
-sa_rmsnorm.spv sa_rmsnorm.comp
 sa_causal_mask.spv sa_causal_mask.comp
 
 # joint-attention DiT (Flux / SD3): fp8 weights, adaLN modulation, 3-axis RoPE, T5 bias
@@ -102,7 +100,6 @@ attn_bias.spv attn_bias.comp
 # Direct3D-V3 sparse DiT
 spdit_rope.spv spdit_rope.comp
 spdit_scatter_heads.spv spdit_scatter_heads.comp
-spdit_pixel_mod.spv spdit_pixel_mod.comp
 
 # tile-size / fused-bias variants of gemm_nt_q8_v
 gemm_nt_q8_v_bm128.spv gemm_nt_q8_v.comp DQBM=128 DQBN=64

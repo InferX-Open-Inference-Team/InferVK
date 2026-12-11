@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 #include "SaDit.hpp"
@@ -628,9 +628,9 @@ bool SaDit::forward(const std::vector<float>& x, int T, float t, const std::vect
             }
             {
                 struct {
-                    uint32_t rows, half_;
-                } pc{(uint32_t)S, (uint32_t)kFfHalf};
-                G.eng.dispatch("sa_swiglu", {ff, gate}, &pc, (uint32_t)(((uint64_t)S * kFfHalf + 255) / 256), 1,
+                    uint32_t rows, half_, mode;
+                } pc{(uint32_t)S, (uint32_t)kFfHalf, 1u};
+                G.eng.dispatch("glu", {ff, gate}, &pc, (uint32_t)(((uint64_t)S * kFfHalf + 255) / 256), 1,
                                1);
             }
             gemmW(gate, b.ffOut.q, b.ffOut.s, b.ffOut.q4k, tmp, (uint32_t)S, (uint32_t)kDim, (uint32_t)kFfHalf);

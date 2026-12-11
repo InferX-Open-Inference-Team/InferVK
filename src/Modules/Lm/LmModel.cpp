@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 #include "LmModel.hpp"
@@ -355,7 +355,7 @@ struct LmModel::Impl {
 
     void rmsnorm(const BufRef& src, const BufRef& w, const BufRef& dst, uint32_t rows, uint32_t d) {
         struct PC { uint32_t rows, d; float eps; } pc{rows, d, cfg.eps};
-        G.eng.dispatch("sa_rmsnorm", {src, w, dst}, &pc, rows, 1, 1);
+        G.eng.dispatch("rmsnorm_fwd", {src, w, dst}, &pc, rows, 1, 1);
     }
 
     void biasAdd(const BufRef& dst, const BufRef& b, uint32_t rows, uint32_t cols) {
@@ -721,9 +721,8 @@ bool LmModel::Impl::denseFfn(int l, int m) {
     rmsnorm(x, L.postNorm, xn, (uint32_t)m, (uint32_t)D);
     gemm(L.up, xn, (uint32_t)m, gateUp, (uint32_t)(2 * F), 0, (uint32_t)F);
     gemm(L.gate, xn, (uint32_t)m, sub(gateUp, (uint64_t)F * 4), (uint32_t)(2 * F), 0, (uint32_t)F);
-    struct PS { uint32_t rows, half_; } ps{(uint32_t)m, (uint32_t)F};
-    G.eng.dispatch(cfg.gelu ? "lm_geglu" : "sa_swiglu", {gateUp, swiglu}, &ps,
-                   (uint32_t)(((uint64_t)m * F + 255) / 256), 1, 1);
+    struct PS { uint32_t rows, half_, mode; } ps{(uint32_t)m, (uint32_t)F, cfg.gelu ? 0u : 1u};
+    G.eng.dispatch("glu", {gateUp, swiglu}, &ps, (uint32_t)(((uint64_t)m * F + 255) / 256), 1, 1);
     gemm(L.down, swiglu, (uint32_t)m, tmp, (uint32_t)D, 0, (uint32_t)D);
     if (cfg.sandwich && L.postFfwNorm.size) rmsnorm(tmp, L.postFfwNorm, tmp, (uint32_t)m, (uint32_t)D);
     struct PC { uint32_t n; } pc{(uint32_t)(m * D)};
@@ -788,8 +787,8 @@ bool LmModel::Impl::moeExperts(int l, int m) {
             const uint64_t dRow = (uint64_t)eid * L.downE.rowsPerExpert;
             gemm(L.upE, xr, 1, gateUp, (uint32_t)(2 * E), gRow, (uint32_t)E);
             gemm(L.gateE, xr, 1, sub(gateUp, (uint64_t)E * 4), (uint32_t)(2 * E), gRow, (uint32_t)E);
-            struct PS { uint32_t rows, half_; } ps{1u, (uint32_t)E};
-            G.eng.dispatch(cfg.gelu ? "lm_geglu" : "sa_swiglu", {gateUp, swiglu}, &ps, (uint32_t)((E + 255) / 256), 1, 1);
+            struct PS { uint32_t rows, half_, mode; } ps{1u, (uint32_t)E, cfg.gelu ? 0u : 1u};
+            G.eng.dispatch("glu", {gateUp, swiglu}, &ps, (uint32_t)((E + 255) / 256), 1, 1);
             gemm(L.downE, swiglu, 1, tmp, (uint32_t)D, dRow, (uint32_t)D);
             struct PA { uint32_t n; float s; } pa{(uint32_t)D, w};
             G.eng.dispatch("add_scaled", {accr, accr, tmp}, &pa, (uint32_t)((D + 255) / 256), 1, 1);
@@ -798,8 +797,8 @@ bool LmModel::Impl::moeExperts(int l, int m) {
             const int FS = cfg.ffnShared;
             gemm(L.upS, xr, 1, gateUp, (uint32_t)(2 * FS), 0, (uint32_t)FS);
             gemm(L.gateS, xr, 1, sub(gateUp, (uint64_t)FS * 4), (uint32_t)(2 * FS), 0, (uint32_t)FS);
-            struct PS { uint32_t rows, half_; } ps{1u, (uint32_t)FS};
-            G.eng.dispatch(cfg.gelu ? "lm_geglu" : "sa_swiglu", {gateUp, swiglu}, &ps, (uint32_t)((FS + 255) / 256), 1, 1);
+            struct PS { uint32_t rows, half_, mode; } ps{1u, (uint32_t)FS, cfg.gelu ? 0u : 1u};
+            G.eng.dispatch("glu", {gateUp, swiglu}, &ps, (uint32_t)((FS + 255) / 256), 1, 1);
             gemm(L.downS, swiglu, 1, tmp, (uint32_t)D, 0, (uint32_t)D);
             struct PA { uint32_t n; float s; } pa{(uint32_t)D, 1.0f};
             G.eng.dispatch("add_scaled", {accr, accr, tmp}, &pa, (uint32_t)((D + 255) / 256), 1, 1);

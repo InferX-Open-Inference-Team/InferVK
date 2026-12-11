@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 #include "SaLm.hpp"
@@ -571,7 +571,7 @@ bool SaLm::generate(const std::vector<int>& prompt, int frames, uint32_t seed, f
             const uint32_t tq = (uint32_t)L.q->type, tk = (uint32_t)L.k->type, tv = (uint32_t)L.v->type;
             const uint32_t to = (uint32_t)L.o->type, tg = (uint32_t)L.gate->type, tu = (uint32_t)L.up->type;
             const uint32_t td = (uint32_t)L.down->type;
-            G.eng.dispatch("sa_rmsnorm", {m->x, m->inNormDev[0], m->xn}, &rp, 2, 1, 1);
+            G.eng.dispatch("rmsnorm_fwd", {m->x, m->inNormDev[0], m->xn}, &rp, 2, 1, 1);
             gemmKq(m->xn, m->wslot(l, 0), m->qb, 2, (uint32_t)D, (uint32_t)D, tq);
             gemmKq(m->xn, m->wslot(l, 1), m->kb, 2, (uint32_t)KV, (uint32_t)D, tk);
             gemmKq(m->xn, m->wslot(l, 2), m->vb, 2, (uint32_t)KV, (uint32_t)D, tv);
@@ -579,8 +579,8 @@ bool SaLm::generate(const std::vector<int>& prompt, int frames, uint32_t seed, f
                 uint32_t rows, d;
                 float eps;
             } qp{(uint32_t)(2 * H), (uint32_t)HD, m->eps}, kp{(uint32_t)(2 * KHV), (uint32_t)HD, m->eps};
-            G.eng.dispatch("sa_rmsnorm", {m->qb, m->qnDev, m->qb}, &qp, (uint32_t)(2 * H), 1, 1);
-            G.eng.dispatch("sa_rmsnorm", {m->kb, m->knDev, m->kb}, &kp, (uint32_t)(2 * KHV), 1, 1);
+            G.eng.dispatch("rmsnorm_fwd", {m->qb, m->qnDev, m->qb}, &qp, (uint32_t)(2 * H), 1, 1);
+            G.eng.dispatch("rmsnorm_fwd", {m->kb, m->knDev, m->kb}, &kp, (uint32_t)(2 * KHV), 1, 1);
             for (int which = 0; which < 2; which++) {
                 struct {
                     uint32_t seq, heads, hd, rot, rowStride, base;
@@ -653,7 +653,7 @@ bool SaLm::generate(const std::vector<int>& prompt, int frames, uint32_t seed, f
                 } ap{(uint32_t)(2 * D), 0};
                 G.eng.dispatch("add2", {m->x, m->x, m->tmp}, &ap, (uint32_t)(((uint64_t)2 * D + 255) / 256), 1, 1);
             }
-            G.eng.dispatch("sa_rmsnorm", {m->x, m->postNormDev[0], m->xn}, &rp, 2, 1, 1);
+            G.eng.dispatch("rmsnorm_fwd", {m->x, m->postNormDev[0], m->xn}, &rp, 2, 1, 1);
             // [value | gate] per row: both projections write with ldc = 2*F so a single SwiGLU
             // pass covers both streams.
             {
@@ -669,9 +669,9 @@ bool SaLm::generate(const std::vector<int>& prompt, int frames, uint32_t seed, f
                                        (uint64_t)2 * 2 * F * 4}},
                                &pg, ((uint32_t)F + 63) / 64, 1, 1);
                 struct {
-                    uint32_t rows, half_;
-                } sg{2u, (uint32_t)F};
-                G.eng.dispatch("sa_swiglu",
+                    uint32_t rows, half_, mode;
+                } sg{2u, (uint32_t)F, 1u};
+                G.eng.dispatch("glu",
                                {BufRef{m->gateUp.buf, m->gateUp.offset, (uint64_t)2 * 2 * F * 4},
                                 BufRef{m->swiglu.buf, m->swiglu.offset, (uint64_t)2 * F * 4}},
                                &sg, (uint32_t)((2 * F + 255) / 256), 1, 1);
@@ -718,7 +718,7 @@ bool SaLm::generate(const std::vector<int>& prompt, int frames, uint32_t seed, f
             }
             G.eng.beginStep();
         }
-        G.eng.dispatch("sa_rmsnorm", {m->x, m->fnDev, m->xn}, &rp, 2, 1, 1);
+        G.eng.dispatch("rmsnorm_fwd", {m->x, m->fnDev, m->xn}, &rp, 2, 1, 1);
         {
             const uint64_t rowBytes = m->lmHead->nbytes / (uint64_t)m->lmHead->shape().first;
             uint64_t rows = std::max<uint64_t>(1, (48ull << 20) / rowBytes);

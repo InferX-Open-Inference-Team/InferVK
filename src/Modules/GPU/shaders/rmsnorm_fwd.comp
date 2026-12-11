@@ -1,5 +1,5 @@
 #version 450
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // sdvk - see LICENSE at the repository root. No warranty.
 // rowwise RMSNorm: out = x * rsqrt(mean(x^2)+eps) * w
@@ -7,7 +7,7 @@ layout(local_size_x = 256) in;
 layout(binding = 0) readonly buffer X { float x[]; };
 layout(binding = 1) readonly buffer W { float w[]; };
 layout(binding = 2) writeonly buffer Y { float y[]; };
-layout(push_constant) uniform PC { uint rows; uint d; float eps; uint pad; } pc;
+layout(push_constant) uniform PC { uint rows; uint d; float eps; } pc;
 
 shared float red[256];
 

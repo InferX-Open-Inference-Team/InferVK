@@ -1,0 +1,34 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 SegmentationFish
+// InferVK - see LICENSE at the repository root. No warranty.
+// adaLN modulation.
+//   mode 0: y[r][j] = x[r][j] * (1 + scale[base + offS + j]) + shift[base + offB + j]
+//   mode 1: y[r][j] = x[r][j] * scale[base + offS + j]        (gate a residual branch)
+// r is the row index, j the channel inside the row, b = r / rowsPerBatch, base = b * bs.
+//
+// `bs` is the element stride between consecutive batches of the modulation output, and offS/offB
+// pick which group inside that stride holds the scale and the shift. A model whose adaLN output
+// packs several (shift, scale, gate) triples per row - Direct3D-V3 stores six of them per patch -
+// sets rowsPerBatch 1, bs = groups*channels and selects the group through offS/offB, so it needs
+// no shader of its own. Note the gate groups are NOT addressed by the mode number: the six
+// Direct3D-V3 outputs are (shift, scale, gate) for the attention half and again for the MLP half,
+// so the gates sit at 2 and 5.
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer S { float scale[]; };
+layout(binding = 2) readonly buffer B { float shift[]; };
+layout(binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint n; uint d; uint rowsPerBatch; uint mode;
+                                   uint offS; uint bs; uint offB; uint pad; } pc;
+
+void main(){
+    uint i = gl_GlobalInvocationID.x;
+    if(i >= pc.n) return;
+    uint r = i / pc.d;
+    uint j = i % pc.d;
+    uint b = pc.rowsPerBatch == 0u ? 0u : r / pc.rowsPerBatch;
+    uint base = b * pc.bs;
+    float s = scale[base + pc.offS + j];
+    y[i] = pc.mode == 0u ? x[i] * (1.0 + s) + shift[base + pc.offB + j] : x[i] * s;
+}

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 #include "gpu_ops.hpp"
@@ -131,7 +131,6 @@ struct P_un {
 struct P_rn {
     uint32_t rows, d;
     float eps;
-    uint32_t pad;
 };
 struct P_ce {
     uint32_t rows, v;
@@ -784,7 +783,7 @@ GTPtr gRmsNorm(const GTPtr& x, const GTPtr& w, float eps) {
     uint64_t rows = gNumel(x->shape) / d;
     bool rg = x->requiresGrad || w->requiresGrad;
     auto out = makeTensor(x->shape, rg, false);
-    P_rn pc{(uint32_t)rows, (uint32_t)d, eps, 0};
+    P_rn pc{(uint32_t)rows, (uint32_t)d, eps};
     G.eng.dispatch("rmsnorm_fwd", {x->data, w->data, out->data}, &pc, (uint32_t)rows, 1, 1);
     if (rg) {
         out->name = "gRmsNorm";
@@ -794,7 +793,7 @@ GTPtr gRmsNorm(const GTPtr& x, const GTPtr& w, float eps) {
             auto gwRow = std::make_shared<GTensor>();
             gwRow->shape = Shape{rows_, d_};
             gwRow->data = stepAlloc(rows_ * d_ * 4);
-            P_rn pc2{(uint32_t)rows_, (uint32_t)d_, 1e-6f, 0};
+            P_rn pc2{(uint32_t)rows_, (uint32_t)d_, 1e-6f};
             if (xp->requiresGrad) {
                 G.eng.dispatch("rmsnorm_bwd", {xp->data, wp->data, op->grad, xp->grad, gwRow->data}, &pc2,
                                (uint32_t)rows_, 1, 1);
