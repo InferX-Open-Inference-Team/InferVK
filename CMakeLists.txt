@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(InferVK LANGUAGES C CXX VERSION 0.4.6)
 
-set(INFERVK_LICENSE "GPL-3.0-only")
+set(INFERVK_LICENSE "AGPL-3.0-only")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -53,6 +53,12 @@ endforeach()
 # ---- core: the SDXL pipeline as a library, no CLI, no sockets ----
 add_library(infervkcore STATIC
     src/Modules/Diffusion/infervk.cpp
+    src/Modules/Diffusion/Mmdit.cpp
+    src/Modules/Diffusion/ThreeD.cpp
+    src/Modules/Diffusion/Mesh.cpp
+    src/Modules/Diffusion/MeshCoords.cpp
+    src/Modules/Diffusion/DinoV3.cpp
+    src/Modules/Diffusion/SparseDit.cpp
     src/Modules/Diffusion/Safetensors.cpp
     src/Modules/Diffusion/GenParams.cpp
     src/Modules/Diffusion/ModelSet.cpp
@@ -96,9 +102,9 @@ if(WIN32)
 endif()
 
 # ---- licensing ----
-# GPL-3.0-only covers everything in src/ except the vendored volk, which stays MIT.
+# AGPL-3.0-only covers everything in src/ except the vendored volk, which stays MIT.
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE DESTINATION .)
-set(INFERVK_GPL_NOTE "InferVK is free software under the GNU GPL v3.0 or later; see LICENSE. volk (src/Modules/GPU/volk) is MIT-licensed.")
+set(INFERVK_AGPL_NOTE "InferVK is free software under the GNU Affero GPL v3.0; see LICENSE. Network users must be offered the source (AGPLv3 section 13). volk (src/Modules/GPU/volk) is MIT-licensed.")
 
 # ---- cli ----
 if(INFERVK_BUILD_CLI)
@@ -116,6 +122,15 @@ if(INFERVK_BUILD_CLI)
         target_compile_options(infervk-lm PRIVATE /O2 /W3)
     else()
         target_compile_options(infervk-lm PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+    endif()
+
+    # Local 3D mesh stage: SDF -> marching tetrahedra -> glTF/PLY
+    add_executable(infervk-3d src/Modules/Diffusion/mesh_main.cpp)
+    target_link_libraries(infervk-3d PRIVATE infervkcore)
+    if(MSVC)
+        target_compile_options(infervk-3d PRIVATE /O2 /W3)
+    else()
+        target_compile_options(infervk-3d PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
     endif()
 
     # Stable Audio Open Small: text -> 44.1 kHz stereo
@@ -146,6 +161,13 @@ endif()
 add_executable(vkbudget tools/vkbudget.cpp)
 target_link_libraries(vkbudget PRIVATE infervkcore)
 
+# ---- SparseDiT window-partition reference check (CPU only) ----
+add_executable(spdit_ref tools/spdit_ref.cpp)
+target_link_libraries(spdit_ref PRIVATE infervkcore)
+
+add_executable(spdit_fwd_ref tools/spdit_fwd_ref.cpp)
+target_link_libraries(spdit_fwd_ref PRIVATE infervkcore)
+
 add_executable(ggufinfo tools/ggufinfo.cpp)
 target_link_libraries(ggufinfo PRIVATE infervkcore)
 
@@ -165,13 +187,17 @@ target_link_libraries(fused_attn_test PRIVATE infervkcore)
 add_executable(gemm_q8_bench tests/gemm_q8_bench.cpp)
 target_link_libraries(gemm_q8_bench PRIVATE infervkcore)
 
+# ---- general N-D im2col / zero_insert (conv + conv_transpose) operator check ----
+add_executable(im2col_test tests/im2col_test.cpp)
+target_link_libraries(im2col_test PRIVATE infervkcore)
+
 # ---- CPU-only shader discovery / first-run compile check (no Vulkan device needed) ----
 add_executable(shader_cache_test tests/shader_cache_test.cpp)
 target_link_libraries(shader_cache_test PRIVATE infervkcore)
 
 # ---- install: binaries plus the GLSL sources the runtime cache compiles on first use ----
 if(INFERVK_BUILD_CLI)
-    install(TARGETS infervk infervk-lm infervk-audio RUNTIME DESTINATION bin)
+    install(TARGETS infervk infervk-lm infervk-3d infervk-audio RUNTIME DESTINATION bin)
 endif()
 if(INFERVK_BUILD_SERVER)
     install(TARGETS infervk-server RUNTIME DESTINATION bin)

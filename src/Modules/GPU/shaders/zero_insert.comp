@@ -1,0 +1,53 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 SegmentationFish
+// sdvk - see LICENSE at the repository root. No warranty.
+//
+// Stride scatter used to express conv_transpose without atomics.
+//
+//   in  : [B][C][D][H][W]                    contiguous
+//   out : [B][C][(D-1)*SD+1][(H-1)*SH+1][(W-1)*SW+1]
+//
+// out[b][c][z][y][x] = in[b][c][z/SD][y/SH][x/SW] when every coordinate is divisible by the
+// matching stride, else 0. Every output element is written exactly once by a gather, so the
+// result is deterministic and needs no float atomics (unreliable on older AMD parts).
+//
+// Feed the result to im2col_nd with a host-flipped kernel and
+//   PD' = (KD-1)*DD - PD,  PH' = (KH-1)*DH - PH,  PW' = (KW-1)*DW - PW
+// to obtain conv_transpose with the original padding.
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer IN { float inx[]; };
+layout(binding = 1) writeonly buffer OUT { float outx[]; };
+
+layout(push_constant) uniform PC {
+    uint C, D, H, W;
+    uint SD, SH, SW;
+    uint OD, OH, OW;
+    uint B;
+} pc;
+
+void main() {
+    uint OP = pc.OD * pc.OH * pc.OW;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.B * pc.C * OP) return;
+
+    uint p = i % OP;
+    uint bc = i / OP;
+    uint b = bc / pc.C;
+    uint c = bc - b * pc.C;
+
+    uint ox = p % pc.OW;
+    uint q = p / pc.OW;
+    uint oy = q % pc.OH;
+    uint oz = q / pc.OH;
+
+    float v = 0.0;
+    if ((ox % pc.SW) == 0u && (oy % pc.SH) == 0u && (oz % pc.SD) == 0u) {
+        uint ix = ox / pc.SW, iy = oy / pc.SH, iz = oz / pc.SD;
+        if (ix < pc.W && iy < pc.H && iz < pc.D) {
+            uint off = (((b * pc.C + c) * pc.D + iz) * pc.H + iy) * pc.W + ix;
+            v = inx[off];
+        }
+    }
+    outx[i] = v;
+}

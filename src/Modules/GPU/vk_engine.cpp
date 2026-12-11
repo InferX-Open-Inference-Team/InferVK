@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 #include "vk_engine.hpp"
@@ -63,6 +63,13 @@ static const KernelDef KERNELS[] = {
     {"gemm_nt_q8_v_bk32", 4, 48, 0x4},
     {"gemm_nt_q8_v_bm128_bk32", 4, 48, 0x4},
     {"gemm_nt_q4k", 3, 48, 0x4},
+    {"gemm_nt_fp8", 3, 48, 0x4},
+    {"modulate", 4, 32, 0x8},
+    {"flux_rope", 1, 32, 0x1},
+    {"attn_bias", 2, 16, 0x1},
+    {"spdit_rope", 3, 24, 0x3},
+    {"spdit_scatter_heads", 3, 20, 0x2},
+    {"spdit_pixel_mod", 3, 16, 0x4},
     {"gemm_nn_q8", 4, 48, 0x4},
     {"copy_nd", 2, 60, 0x1},
     {"ew2", 3, 56, 0x1},
@@ -117,6 +124,8 @@ static const KernelDef KERNELS[] = {
     {"attn_softmax_bwd", 5, 20, 0x18},
     {"im2col", 2, 20, 0x2},
     {"im2col_s2", 2, 32, 0x2},  // C,H,W,OH,OW,off at +20, then row0/rows for banded dispatch
+    {"im2col_nd", 2, 80, 0x2},    // general N-D: C,D,H,W | K | S | P | dil | O | B
+    {"zero_insert", 2, 48, 0x2},  // stride scatter used to build conv_transpose
     {"layernorm_fwd", 4, 16, 0x8},
     {"causal_mask", 1, 12, 0x1},
     {"groupnorm", 4, 20, 0x8},
@@ -437,7 +446,12 @@ void Engine::init() {
     VK_CHECK(vkCreateCommandPool(dev_, &pci, nullptr, &pool_));
     VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VK_CHECK(vkCreateFence(dev_, &fi, nullptr, &stepFence_));
-    stagingArena_.init(dev_, phys_, 256ull << 20, false, true);
+    // In-step uploads share this host-visible ring (weights, activations, embeddings). 256 MB is
+    // enough for the image models, but a sparse-DiT block slot is ~215 MB on its own, so allow the
+    // size to be raised from the environment instead of failing with "arena out of memory".
+    uint64_t stagingBytes = 256ull << 20;
+    if (const char* e = std::getenv("INFERVK_STAGING_MB")) stagingBytes = std::strtoull(e, nullptr, 10) << 20;
+    stagingArena_.init(dev_, phys_, stagingBytes, false, true);
     upCap_ = upUsed_ = 0;
     safeBarriers_ = std::getenv("OFC_SAFE_BARRIERS") != nullptr;
     if (safeBarriers_) std::fprintf(stderr, "[vk] OFC_SAFE_BARRIERS=1: barrier after every op\n");
@@ -524,6 +538,22 @@ void Engine::destroy() {
 }
 
 Engine::~Engine() { destroy(); }
+
+Arena& Engine::weightArena(uint64_t bytes) {
+    if (weightArena_.cap() >= bytes) return weightArena_;
+    // Same backoff as initArenas: the driver may round up, or refuse a single allocation outright.
+    // Step down by 64 MB (and make at least one attempt) so a small request still lands.
+    for (uint64_t want = std::max<uint64_t>(bytes, 32ull << 20);; want = want > (64ull << 20) ? want - (64ull << 20) : 0) {
+        try {
+            weightArena_.init(dev_, phys_, want, true, false);
+            std::fprintf(stderr, "[vk] weight arena %.1f MB for a %.1f MB request\n", want / 1e6, bytes / 1e6);
+            return weightArena_;
+        } catch (const OomError&) {
+            if (!want) break;
+        }
+    }
+    throw OomError("weight arena could not be allocated");
+}
 
 void Engine::initArenas(uint64_t stepBytes, uint64_t scratchBytes) {
     // Tiled decode re-enters here once per tile. Allocating a fresh multi-GB VkDeviceMemory on

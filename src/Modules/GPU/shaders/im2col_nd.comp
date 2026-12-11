@@ -1,0 +1,64 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 SegmentationFish
+// sdvk - see LICENSE at the repository root. No warranty.
+//
+// General N-D im2col (1D / 2D / 3D via degenerate dims).
+//
+//   in  : [B][C][D][H][W]   contiguous
+//   out : [B][C*KD*KH*KW][OD*OH*OW]
+//
+// The output is laid out exactly as a gemm_nt right-hand operand, so a convolution is
+// just `gemm_nt(col, weight[Cout][K], out)` with K = C*KD*KH*KW, and every conv1d/2d/3d
+// falls out of this one kernel. 1D uses D=1,H=1; 2D uses D=1.
+//
+// conv_transpose is expressed as zero_insert (stride scatter) followed by this kernel with
+// a host-side flipped weight and PD' = (KD-1)*DD - PD, so no atomics are needed anywhere.
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer IN { float inx[]; };
+layout(binding = 1) writeonly buffer COL { float col[]; };
+
+layout(push_constant) uniform PC {
+    uint C, D, H, W;
+    uint KD, KH, KW;
+    uint SD, SH, SW;
+    uint PD, PH, PW;
+    uint DD, DH, DW;
+    uint OD, OH, OW;
+    uint B;
+} pc;
+
+void main() {
+    uint OP = pc.OD * pc.OH * pc.OW;
+    uint K = pc.C * pc.KD * pc.KH * pc.KW;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.B * K * OP) return;
+
+    uint p = i % OP;
+    uint k = i / OP;
+    uint b = k / K;
+    k -= b * K;
+
+    uint kw = k % pc.KW;
+    uint t = k / pc.KW;
+    uint kh = t % pc.KH;
+    t /= pc.KH;
+    uint kd = t % pc.KD;
+    uint c = t / pc.KD;
+
+    uint ow = p % pc.OW;
+    uint q = p / pc.OW;
+    uint oh = q % pc.OH;
+    uint od = q / pc.OH;
+
+    int id = int(od * pc.SD + kd * pc.DD) - int(pc.PD);
+    int ih = int(oh * pc.SH + kh * pc.DH) - int(pc.PH);
+    int iw = int(ow * pc.SW + kw * pc.DW) - int(pc.PW);
+
+    float v = 0.0;
+    if (id >= 0 && id < int(pc.D) && ih >= 0 && ih < int(pc.H) && iw >= 0 && iw < int(pc.W)) {
+        uint off = (((b * pc.C + c) * pc.D + uint(id)) * pc.H + uint(ih)) * pc.W + uint(iw);
+        v = inx[off];
+    }
+    col[i] = v;
+}
