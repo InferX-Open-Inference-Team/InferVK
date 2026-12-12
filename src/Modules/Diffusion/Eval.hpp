@@ -63,7 +63,7 @@ void unloadModel(EvalModel& m);
 bool ensureDevice(const std::string& spvDir, std::string& err, int device = 0);
 // Rebuild the persistent weight pool (drops every resident weight). The DiT paths size it for
 // CLIP-L / VAE instead of a UNet.
-void resetParamArena(uint64_t bytes);
+void resetParamArena(uint64_t bytes, bool hostVisible = false);
 
 // Full generate() equivalent: encode, sample, write the latent, optional TAESD preview, decode,
 // write the image. Throws only on programmer error; runtime failures land in RunResult::error.

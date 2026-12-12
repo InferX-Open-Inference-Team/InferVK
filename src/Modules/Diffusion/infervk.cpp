@@ -3296,7 +3296,7 @@ bool ensureDevice(const std::string& spvDir, std::string& err, int device) {
 
 // ================================================================ model load
 
-void resetParamArena(uint64_t bytes) { ensureParamArena(bytes, false, true); }
+void resetParamArena(uint64_t bytes, bool hostVisible) { ensureParamArena(bytes, hostVisible, true); }
 
 // 6400 MB used to be unconditional, which cannot fit an 8 GB card once the desktop holds its
 // share. Size the arena from the file instead: a Q8_0 GGUF lands near its byte size, a
@@ -4528,9 +4528,12 @@ RunResult run(EvalModel& m, const GenParams& in, const ProgressFn& onProgress) {
             if (!ofc::sdxl::resolveModels(p, set, err)) throw std::runtime_error(err);
         }
         // Joint-attention DiT (Flux.1): a different executor, conditioner set and sampler.
-        if (p.arch == 3)
-            return ofc::mmdit::run(p, p.models.dit, p.models.t5, p.models.t5tok, p.models.te1, p.models.clipTok,
-                                   p.models.vae, onProgress);
+        if (p.arch == 3) {
+            RunResult r = ofc::mmdit::run(p, p.models.dit, p.models.t5, p.models.t5tok, p.models.te1, p.models.clipTok,
+                                          p.models.vae, onProgress);
+            G.eng.profileDump();  // no-op unless OFC_KERNEL_PROFILE is set
+            return r;
+        }
         if (!m.loaded) {
             detectArch(p.models.unet);
             std::string err;

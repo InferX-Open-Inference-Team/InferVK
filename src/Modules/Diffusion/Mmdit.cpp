@@ -20,6 +20,7 @@
 #include "Modules/Audio/SaTokenizer.hpp"
 #include "Modules/Diffusion/ClipTokenizer.hpp"
 #include "Modules/Diffusion/Safetensors.hpp"
+#include "Modules/GPU/fused_attn.hpp"
 #include "Modules/GPU/gpu_ops.hpp"
 
 #include <algorithm>
@@ -35,6 +36,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace ofc;
@@ -126,6 +128,62 @@ static size_t aliasPrefixLen(const std::string& n) {
     return 0;
 }
 
+// Bytes the tensor actually occupies in the file. A packed W4 payload declares the logical
+// element count (shape [N, K]) while storing half as many bytes, so dtype x numel overstates it
+// by 2x and made the probe report 22.9 GB for a 6.3 GB checkpoint.
+uint64_t storedBytes(const STTensor& t) {
+    if (t.end > t.begin) return t.end - t.begin;
+    uint64_t per = t.dtype == "F32" ? 4 : (t.dtype == "F8_E4M3" || t.dtype == "U8" || t.dtype == "I8" ? 1 : 2);
+    return numelOf(t) * per;
+}
+
+// Bytes one tensor occupies inside a block slot, mirroring slotLoad(): packed W4 payloads and
+// their scales keep their stored size, 1-D tensors are widened to fp32, the rest stay as they are.
+uint64_t slotBytesFor(const STTensor& t) {
+    if (endsWith(t.name, ".q4") || endsWith(t.name, ".s")) return storedBytes(t);
+    uint64_t nel = numelOf(t);
+    bool f32 = t.dtype != "F8_E4M3" || t.shape.size() <= 1;
+    return f32 ? nel * 4 : nel;
+}
+
+// Largest single block of weights in a checkpoint, i.e. the slot the streaming path must fit.
+// Tensor names group by their first two dotted fields (double_blocks.7.*, encoder.block.11.*).
+// The alias prefixes are stripped first — otherwise every "text_encoders.t5xxl.transformer.*"
+// tensor collapses into one 4.6 GB group — and each base name is counted once, because the map
+// holds both the prefixed and the stripped spelling.
+uint64_t biggestBlock(const Source& src) {
+    auto isIndex = [](const std::string& f) {
+        if (f.empty() || f.size() > 6) return false;
+        for (char c : f)
+            if (!std::isdigit((unsigned char)c)) return false;
+        return true;
+    };
+    std::unordered_map<std::string, uint64_t> per;
+    std::unordered_set<std::string> seen;
+    for (auto& kv : src.map) {
+        const std::string& n = kv.first;
+        size_t off = aliasPrefixLen(n);
+        std::string base = off ? n.substr(off) : n;
+        if (!seen.insert(base).second) continue;
+        // key = everything up to and including the first numeric field: double_blocks.7,
+        // encoder.block.11, single_blocks.3
+        std::string key;
+        size_t pos = 0;
+        while (pos < base.size()) {
+            size_t dot = base.find('.', pos);
+            std::string f = base.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+            if (!key.empty()) key += '.';
+            key += f;
+            if (isIndex(f) || dot == std::string::npos) break;
+            pos = dot + 1;
+        }
+        per[key] += slotBytesFor(*kv.second.t) + 256;  // +256 mirrors slotLoad padding
+    }
+    uint64_t best = 0;
+    for (auto& kv : per) best = std::max(best, kv.second);
+    return best + (2ull << 20);  // a couple of MB of slack: the estimate must never be the thing that fails
+}
+
 // "dit-fp8-00001-of-00004.safetensors" -> all four paths in order; a single file stays as is.
 std::vector<std::string> shardSet(const std::string& path) {
     std::vector<std::string> one{path};
@@ -168,8 +226,7 @@ bool openSource(Source& s, const std::string& path, std::string& err, const char
             s.map[t.name] = w;
             size_t al = aliasPrefixLen(t.name);
             if (al) s.map[t.name.substr(al)] = w;
-            uint64_t per = t.dtype == "F32" ? 4 : (t.dtype == "F8_E4M3" ? 1 : 2);
-            s.bytes += numelOf(t) * per;
+            s.bytes += storedBytes(t);
         }
         s.shards.push_back(std::move(st));
     }
@@ -233,6 +290,131 @@ std::vector<float> readRows(const Source& s, const std::string& name, uint64_t r
 }
 
 Source gDit, gT5, gClip;
+
+// ---------------------------------------------------------------- resident W4A16 weights
+//
+// A quantised checkpoint keeps every DiT tensor in a device-local pool for the whole run.
+// The slot layer still exposes the same [<name>, BufRef] view, so the block code does not know
+// whether a matrix was streamed from disk or is already sitting in VRAM.
+//
+// The pool is carved into <=3 GB chunks rather than one allocation: this driver refuses a single
+// device-local allocation much past 4 GB, and WDDM mirrors every one of them in system RAM, so a
+// 6.4 GB request fails outright on a 16 GB machine even though the card reports 7936 MB.
+
+struct ResidentWeights {
+    bool active = false;
+    uint64_t bytes = 0;
+    std::vector<std::unique_ptr<Arena>> pools;
+    std::unordered_map<std::string, BufRef> map;
+};
+ResidentWeights gRes;
+
+bool quantizedDit(const Source& s) {
+    return s.has("img_in.weight.q4") || s.has("x_embedder.proj.weight.q4");
+}
+
+uint64_t align256(uint64_t n) { return (n + 255) & ~255ull; }
+
+uint64_t residentTensorBytes(const STTensor& t) {
+    uint64_t raw = t.end > t.begin ? t.end - t.begin : numelOf(t);
+    bool q = endsWith(t.name, ".q4") || endsWith(t.name, ".s");
+    bool small = t.shape.size() <= 1 && t.dtype != "F32";
+    return align256(q || !small ? raw : numelOf(t) * 4);
+}
+
+uint64_t residentWeightBytes(const Source& src) {
+    uint64_t total = 0;
+    for (const auto& st : src.shards)
+        for (const auto& t : st->tensors()) total += residentTensorBytes(t);
+    return total;
+}
+
+void releaseResident() {
+    gRes.pools.clear();
+    gRes.map.clear();
+    gRes.bytes = 0;
+    gRes.active = false;
+}
+
+// Chunked allocation in 64 MB pieces. Measured on this RX 580 / 8 GB: a single allocation above
+// 4 GiB is refused outright, and the total available device-local budget lands at 6.0-6.2 GB
+// regardless of chunk size — so 64 MB pieces simply use up whatever is left instead of guessing.
+// Allocation stops at the first failure and keeps what it got: partial residency is the point,
+// the remaining tensors keep streaming from disk (see slotLoad).
+bool allocResidentPools(uint64_t need, uint64_t cap) {
+    need = std::min(need, cap);
+    const uint64_t kChunk = 64ull << 20;
+    // Hold a slice of the budget back while the pools are sized, then hand it back: the staging
+    // rings are host-visible and come out of the same pot, and without this the first download
+    // after a full fill dies with OUT_OF_DEVICE_MEMORY.
+    const uint64_t kReserve = 768ull << 20;
+    std::unique_ptr<Arena> hold;
+    try {
+        hold = std::make_unique<Arena>();
+        hold->init(G.eng.device(), G.eng.physDevice(), kReserve, false, true);
+    } catch (const OomError&) {
+        hold.reset();
+    }
+    uint64_t got = 0;
+    while (got < need) {
+        uint64_t want = std::min(kChunk, need - got);
+        auto a = std::make_unique<Arena>();
+        try {
+            a->init(G.eng.device(), G.eng.physDevice(), want, true, false);
+        } catch (const OomError&) {
+            break;
+        }
+        gRes.pools.push_back(std::move(a));
+        got += want;
+    }
+    if (hold) hold->destroy();
+    // below ~256 MB the leftover is not worth a second code path; stream everything instead
+    if (got < (256ull << 20)) {
+        releaseResident();
+        return false;
+    }
+    return true;
+}
+
+// Fills the pools in tensor order and reports how much of the checkpoint made it. Tensors that
+// do not fit are left out of gRes.map; slotLoad streams exactly those from disk every step.
+bool loadResidentWeights(const Source& src, uint64_t cap) {
+    uint64_t need = residentWeightBytes(src);
+    if (!allocResidentPools(need, cap)) return false;
+    uint64_t capTotal = 0;
+    for (auto& p : gRes.pools) capTotal += p->cap();
+    std::printf("[resident] %.2f GB of W4A16 weights fit in %.2f GB of VRAM (%zu pool(s), %.2f GB streamed)\n",
+                std::min(need, capTotal) / 1073741824.0, capTotal / 1073741824.0, gRes.pools.size(),
+                need > capTotal ? (need - capTotal) / 1073741824.0 : 0.0);
+    uint64_t pending = 0;
+    size_t pi = 0;
+    for (size_t si = 0; si < src.shards.size(); si++) {
+        for (const auto& t : src.shards[si]->tensors()) {
+            uint64_t bytes = residentTensorBytes(t);
+            while (pi < gRes.pools.size() && gRes.pools[pi]->used() + bytes > gRes.pools[pi]->cap()) pi++;
+            if (pi == gRes.pools.size()) continue;  // no room left: this tensor keeps streaming
+            BufRef dst = gRes.pools[pi]->alloc(bytes);
+            void* p = G.eng.beginUpload(dst, bytes);
+            bool small = t.shape.size() <= 1 && t.dtype != "F32";
+            if (small && !endsWith(t.name, ".s")) {
+                std::vector<float> v = readF32(src, t.name);
+                std::memcpy(p, v.data(), v.size() * 4);
+            } else if (!src.shards[si]->read(t, p, bytes)) {
+                fail("short read " + t.name);
+            }
+            gRes.map[t.name] = BufRef{dst.buf, dst.offset, bytes};
+            pending += bytes;
+            if (pending >= (64ull << 20)) {
+                G.eng.flushUploads();
+                pending = 0;
+            }
+        }
+    }
+    G.eng.flushUploads();
+    gRes.bytes = need;
+    gRes.active = true;
+    return true;
+}
 
 // ---------------------------------------------------------------- dispatch helpers
 
@@ -398,6 +580,21 @@ void gemmNtFp8(const BufRef& A, const BufRef& B, const BufRef& C, uint32_t M, ui
     disp("gemm_nt_fp8", {A, B, C}, &pc, ceilDiv(N, 64), ceilDiv(M, 64), batch);
 }
 
+void gemmNtQ4(const BufRef& A, const BufRef& B, const BufRef& C, const BufRef& S, uint32_t M, uint32_t N, uint32_t K,
+              uint32_t batch, uint32_t sA, uint32_t sB, uint32_t sC) {
+    Pg pc{M, N, K, 0, sA, sB, sC, batch, 0, 0, 0, 0};
+    // The 128x128 schedule dequantises a whole 32-bit word (eight nibbles) with the single F16
+    // scale that covers it, so the packed row has to be word aligned: K % 32 == 0 puts every
+    // eight-nibble group inside one quantization group. Everything else falls back to the 64x64
+    // scalar-dequant kernel, which only needs K to be even. INFERVK_Q4_SCALAR forces the old
+    // schedule so the two can be A/B'd on a real run.
+    static const bool q4Scalar = std::getenv("INFERVK_Q4_SCALAR") != nullptr;
+    if (K % 32u == 0u && !q4Scalar)
+        disp("gemm_nt_q4g32_bm128", {A, B, C, S}, &pc, ceilDiv(N, 128), ceilDiv(M, 128), batch);
+    else
+        disp("gemm_nt_q4g32", {A, B, C, S}, &pc, ceilDiv(N, 64), ceilDiv(M, 64), batch);
+}
+
 void gemmNn(const BufRef& A, const BufRef& B, const BufRef& C, uint32_t M, uint32_t N, uint32_t K, uint32_t batch,
             uint32_t sA, uint32_t sB, uint32_t sC) {
     Pg pc{M, N, K, 0, sA, sB, sC, batch, 0, 0, 0, 0};
@@ -427,6 +624,32 @@ void slotLoad(Slot& s, const Source& src, const std::vector<std::string>& names)
     s.w.clear();
     s.f.clear();
     s.dims.clear();
+    // Partially resident checkpoints: bind whatever the weight pools already hold, then let the
+    // streaming loop below fetch the tensors that did not fit. Both kinds of BufRef live in the
+    // same slot maps, so nothing downstream knows the difference.
+    if (gRes.active && &src == &gDit) {
+        for (const auto& n : names) {
+            const WT* shapeW = src.find(n + ".q4");
+            const WT* plain = shapeW ? nullptr : src.find(n);
+            if (!shapeW && !plain) fail("missing tensor " + n);
+            const STTensor& t = shapeW ? *shapeW->t : *plain->t;
+            uint32_t rows = t.shape.size() >= 2 ? (uint32_t)t.shape[0] : (uint32_t)numelOf(t);
+            uint32_t cols = t.shape.size() >= 2 ? (uint32_t)t.shape[1] : 1;
+            s.dims[n] = {rows, cols};
+            auto q4 = gRes.map.find(n + ".q4");
+            if (q4 != gRes.map.end()) {
+                auto sc = gRes.map.find(n + ".s");
+                if (sc == gRes.map.end()) fail("missing scales for " + n);
+                s.w[n] = q4->second;
+                s.f[n + ".s"] = sc->second;
+                continue;
+            }
+            auto r = gRes.map.find(n);
+            if (r == gRes.map.end()) continue;  // did not fit in the pools: streamed below
+            if (t.shape.size() >= 2 && t.dtype == "F8_E4M3") s.w[n] = r->second;
+            else s.f[n] = r->second;
+        }
+    }
     gHost.clear();
     gHost.reserve((size_t)s.cap);
     struct Ent {
@@ -436,6 +659,34 @@ void slotLoad(Slot& s, const Source& src, const std::vector<std::string>& names)
     };
     std::vector<Ent> ents;
     for (auto& n : names) {
+        if (s.w.count(n) || s.f.count(n)) continue;  // already bound from the resident pools
+        // A W4A16 checkpoint stores the matrix as <n>.q4 (packed nibbles, half the bytes its
+        // declared [N, K] shape implies) plus <n>.s (F16 scales, one per 32 weights). Both go
+        // into the same slot; linearSlot() then dispatches gemmNtQ4 on the pair.
+        const WT* q4w = src.find(n + ".q4");
+        if (q4w) {
+            const WT* sw = src.find(n + ".s");
+            if (!sw) fail("missing scales for " + n);
+            const STTensor& tq = *q4w->t;
+            const STTensor& ts = *sw->t;
+            uint64_t bq = storedBytes(tq), bs = storedBytes(ts);
+            while (gHost.size() % 256) gHost.push_back(0);
+            uint64_t offq = gHost.size();
+            gHost.resize(offq + bq);
+            if (!src.shards[q4w->shard]->read(tq, &gHost[offq], bq)) fail("short read " + n + ".q4");
+            while (gHost.size() % 256) gHost.push_back(0);
+            uint64_t offs = gHost.size();
+            gHost.resize(offs + bs);
+            if (!src.shards[sw->shard]->read(ts, &gHost[offs], bs)) fail("short read " + n + ".s");
+            // the matrix keeps its plain name in the slot, exactly as the resident path does, so
+            // linearSlot() finds <name> (packed) and <name>.s (scales)
+            ents.push_back({n, offq, bq, false});
+            ents.push_back({n + ".s", offs, bs, true});
+            uint32_t rows = tq.shape.size() >= 2 ? (uint32_t)tq.shape[0] : (uint32_t)numelOf(tq);
+            uint32_t cols = tq.shape.size() >= 2 ? (uint32_t)tq.shape[1] : 1;
+            s.dims[n] = {rows, cols};
+            continue;
+        }
         const WT* w = src.find(n);
         if (!w) fail("missing tensor " + n);
         const STTensor& t = *w->t;
@@ -458,12 +709,13 @@ void slotLoad(Slot& s, const Source& src, const std::vector<std::string>& names)
         s.dims[n] = {rows, cols};
     }
     if (gHost.size() > s.cap) {
-        char m[160];
-        std::snprintf(m, sizeof m, "block of weights exceeds its slot (%llu MB > %llu MB, %zu tensors)",
-                      (unsigned long long)(gHost.size() >> 20), (unsigned long long)(s.cap >> 20), names.size());
+        char m[320];
+        std::snprintf(m, sizeof m, "block of weights exceeds its slot (%llu MB > %llu MB, %zu tensors, first %s)",
+                      (unsigned long long)(gHost.size() >> 20), (unsigned long long)(s.cap >> 20), names.size(),
+                      names.empty() ? "-" : names.front().c_str());
         fail(m);
     }
-    G.eng.uploadNow(s.buf, gHost.data(), gHost.size());
+    if (!gHost.empty()) G.eng.uploadNow(s.buf, gHost.data(), gHost.size());
     for (auto& e : ents) {
         BufRef r{s.buf.buf, s.buf.offset + e.off, e.bytes};
         if (e.f32) s.f[e.name] = r;
@@ -477,6 +729,7 @@ const BufRef& slotW(const Slot& s, const std::string& n) {
     return it->second;
 }
 bool slotHasF(const Slot& s, const std::string& n) { return s.f.count(n) != 0; }
+bool slotHasW(const Slot& s, const std::string& n) { return s.w.count(n) != 0; }
 const BufRef& slotF(const Slot& s, const std::string& n) {
     auto it = s.f.find(n);
     if (it == s.f.end()) fail("tensor not in slot: " + n);
@@ -494,9 +747,18 @@ BufRef linearSlot(const Slot& s, const BufRef& x, const std::string& prefix, uin
                   uint64_t rowOff = 0) {
     auto d = slotDims(s, prefix + ".weight");
     uint32_t nout = d.first - (uint32_t)rowOff, nin = d.second;
-    BufRef w = viewBytes(slotW(s, prefix + ".weight"), rowOff * nin);
     BufRef y = allocF((uint64_t)rows * nout);
-    gemmNtFp8(x, w, y, rows, nout, nin, 1, 0, 0, 0);
+    const std::string wn = prefix + ".weight";
+    if (slotHasF(s, wn)) {
+        gemmNt(x, slotF(s, wn), y, rows, nout, nin, 1, 0, 0, 0);
+    } else if (slotHasW(s, wn) && slotHasF(s, wn + ".s")) {
+        BufRef w = viewBytes(slotW(s, wn), rowOff * (nin / 2));
+        BufRef sc = viewBytes(slotF(s, wn + ".s"), rowOff * (nin / 32) * 2);
+        gemmNtQ4(x, w, y, sc, rows, nout, nin, 1, 0, 0, 0);
+    } else {
+        BufRef w = viewBytes(slotW(s, wn), rowOff * nin);
+        gemmNtFp8(x, w, y, rows, nout, nin, 1, 0, 0, 0);
+    }
     // a row offset slices the weight rows *and* the matching bias slice; reading the bias from
     // the start of the tensor silently pairs the MLP half of single_blocks.linear1 with the qkv
     // half's bias
@@ -535,24 +797,50 @@ void unpackHeads(const BufRef& dst, const BufRef& src, uint32_t B, uint32_t T, u
     copyNd(viewBytes(dst, (uint64_t)h0 * hd * 4), src, hd, T, hc, B, 1, C, hd, T * C, 1, hd, T * hd, hc * T * hd);
 }
 
-// out = softmax(q k^T / sqrt(hd) + bias) v, chunked over heads so the score tile stays bounded.
+// out = softmax(q k^T / sqrt(hd) + bias) v. Without an additive bias (the DiT joint-attention
+// case) the fused kernel keeps the score tile in registers/shared memory and avoids the
+// packHeads + GEMM + softmax + GEMM + unpackHeads chain. The materialised path stays for T5/CLIP
+// relative-position bias and for the score-dump debug hook.
 BufRef attention(const BufRef& q, const BufRef& k, const BufRef& v, uint32_t B, uint32_t Tq, uint32_t Tk, uint32_t C,
                  uint32_t heads, const BufRef* bias, uint32_t biasStride) {
     uint32_t hd = C / heads;
+    BufRef out = allocF((uint64_t)B * Tq * C);
+    if (!bias && gAttnDumpLeft <= 0 && fusedAttnSupported(C, heads)) {
+        // q/k/v/out are [B][T][C]; the fused kernel takes one [T][C] plane at a time.
+        for (uint32_t bb = 0; bb < B; bb++) {
+            FusedAttnArgs a;
+            a.q = viewBytes(q, (uint64_t)bb * Tq * C * 4);
+            a.k = viewBytes(k, (uint64_t)bb * Tk * C * 4);
+            a.v = viewBytes(v, (uint64_t)bb * Tk * C * 4);
+            a.out = viewBytes(out, (uint64_t)bb * Tq * C * 4);
+            a.Tq = Tq;
+            a.Tk = Tk;
+            a.C = C;
+            a.heads = heads;
+            fusedAttention(G.eng, a);
+        }
+        return out;
+    }
     uint64_t per = (uint64_t)B * Tq * Tk;
     uint32_t chunk =
         (uint32_t)std::max<uint64_t>(1, std::min<uint64_t>(heads, (28ull << 20) / std::max<uint64_t>(1, per)));
     float scale = 1.0f / std::sqrt((float)hd);
-    BufRef out = allocF((uint64_t)B * Tq * C);
+    // The per-head-chunk buffers are hoisted out of the loop. The step arena is a bump allocator
+    // with no free, so allocating them inside leaked heads/chunk copies per call: at 1024² that
+    // was 24 x (Tq*Tk + 3*Tk*hd) floats = 2.2 GB, which no --step-mb could satisfy and is what
+    // actually kept that canvas from running. A smaller final chunk simply uses less of them.
+    uint32_t hcMax = std::min(chunk, heads);
+    BufRef qp = allocF((uint64_t)B * hcMax * Tq * hd);
+    BufRef kp = allocF((uint64_t)B * hcMax * Tk * hd);
+    BufRef vp = allocF((uint64_t)B * hcMax * Tk * hd);
+    BufRef S = allocF((uint64_t)B * hcMax * Tq * Tk);
+    BufRef P = allocF((uint64_t)B * hcMax * Tq * Tk);
+    BufRef O = allocF((uint64_t)B * hcMax * Tq * hd);
     for (uint32_t h0 = 0; h0 < heads; h0 += chunk) {
         uint32_t hc = std::min(chunk, heads - h0);
-        BufRef qp = allocF((uint64_t)B * hc * Tq * hd);
-        BufRef kp = allocF((uint64_t)B * hc * Tk * hd);
-        BufRef vp = allocF((uint64_t)B * hc * Tk * hd);
         packHeads(qp, q, B, Tq, C, heads, h0, hc, scale);
         packHeads(kp, k, B, Tk, C, heads, h0, hc, 1.0f);
         packHeads(vp, v, B, Tk, C, heads, h0, hc, 1.0f);
-        BufRef S = allocF((uint64_t)B * hc * Tq * Tk);
         gemmNt(qp, kp, S, Tq, Tk, hd, B * hc, Tq * hd, Tk * hd, Tq * Tk);
         if (bias) {
             struct {
@@ -574,10 +862,8 @@ BufRef attention(const BufRef& q, const BufRef& k, const BufRef& v, uint32_t B, 
                        1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0);
             }
         }
-        BufRef P = allocF((uint64_t)B * hc * Tq * Tk);
         P2 ps{B * hc * Tq, Tk};
         disp("softmax_fwd", {S, P}, &ps, B * hc * Tq);
-        BufRef O = allocF((uint64_t)B * hc * Tq * hd);
         gemmNn(P, vp, O, Tq, hd, Tk, B * hc, Tq * Tk, Tk * hd, Tq * hd);
         unpackHeads(out, O, B, Tq, C, heads, h0, hc);
     }
@@ -724,8 +1010,7 @@ bool probeDit(const std::vector<std::string>& files, Probe& out, std::string& er
             }
             for (auto& t : st->tensors()) {
                 s.map[t.name] = WT{(int)i, &t};
-                uint64_t per = t.dtype == "F32" ? 4 : (t.dtype == "F8_E4M3" ? 1 : 2);
-                s.bytes += numelOf(t) * per;
+                s.bytes += storedBytes(t);
             }
             s.shards.push_back(std::move(st));
         }
@@ -734,9 +1019,10 @@ bool probeDit(const std::vector<std::string>& files, Probe& out, std::string& er
     out.files = s.paths;
     out.weightBytes = s.bytes;
 
-    if (s.has("double_blocks.0.img_attn.qkv.weight")) {
+    auto hasW = [&](const std::string& n) { return s.has(n) || s.has(n + ".q4"); };
+    if (hasW("double_blocks.0.img_attn.qkv.weight")) {
         out.family = "flux";
-    } else if (s.has("joint_blocks.0.x_block.attn.qkv.weight")) {
+    } else if (hasW("joint_blocks.0.x_block.attn.qkv.weight")) {
         out.family = "sd3";
     } else {
         err = "not a joint-attention DiT (no double_blocks.*.img_attn.qkv / joint_blocks.*.x_block.attn.qkv): " +
@@ -746,6 +1032,7 @@ bool probeDit(const std::vector<std::string>& files, Probe& out, std::string& er
 
     auto dims2 = [&](const std::string& n) -> std::pair<int, int> {
         const WT* w = s.find(n);
+        if (!w) w = s.find(n + ".q4");
         if (!w || w->t->shape.size() < 2) return {0, 0};
         return {(int)w->t->shape[0], (int)w->t->shape[1]};
     };
@@ -780,6 +1067,7 @@ bool probeDit(const std::vector<std::string>& files, Probe& out, std::string& er
     }
     // patch size / latent channels from the input projection width
     const WT* inW = s.find(inName);
+    if (!inW) inW = s.find(inName + ".q4");
     int inWidth = out.family == "flux" ? inDims.second
                                        : (int)(numelOf(*inW->t) / (uint64_t)out.hidden);
     out.patch = 2;
@@ -793,14 +1081,15 @@ bool probeDit(const std::vector<std::string>& files, Probe& out, std::string& er
     out.ctxDim = txt.second;
     // SD3 feeds only the T5 sequence to context_embedder; CLIP-L/G contribute the pooled vector.
     out.ctxTokens = 512;
-    out.guidanceEmbed = s.has("guidance_in.in_layer.weight");
+    out.guidanceEmbed = hasW("guidance_in.in_layer.weight");
 
     int nd = 0;
-    while (s.has(db + std::to_string(nd) + "." + (out.family == "flux" ? "img_attn.qkv.weight" : "x_block.attn.qkv.weight")))
+    while (hasW(db + std::to_string(nd) + "." + (out.family == "flux" ? "img_attn.qkv.weight"
+                                                                        : "x_block.attn.qkv.weight")))
         nd++;
     out.doubleBlocks = nd;
     int ns = 0;
-    while (s.has("single_blocks." + std::to_string(ns) + ".linear1.weight")) ns++;
+    while (hasW("single_blocks." + std::to_string(ns) + ".linear1.weight")) ns++;
     out.singleBlocks = ns;
     out.ok = nd > 0;
     if (!out.ok) err = "DiT has no transformer blocks";
@@ -1409,8 +1698,11 @@ BufRef ditForward(const DitCfg& c, Slot& slot, Slot& misc, const BufRef& imgIn, 
             } rp{T * heads * hd / 2, heads, hd, 1u, 1u, gridW, h0, h0 + h1, h0, h1, h2, 10000.0f};
             BufRef qv = viewBytes(qI, (uint64_t)bb * T * d * 4);
             BufRef kv = viewBytes(kI, (uint64_t)bb * T * d * 4);
-            disp("rope_axis", {qv, kv}, &rp, ceilDiv(rp.n, 256));
-            disp("rope_axis", {kv, qv}, &rp, ceilDiv(rp.n, 256));
+            // rope_axis keeps a third binding for the Direct3D-V3 coordinate table; the grid
+            // position mode never reads it, but the descriptor still has to point somewhere.
+            BufRef aux = allocF(16);
+            disp("rope_axis", {qv, kv, aux}, &rp, ceilDiv(rp.n, 256));
+            disp("rope_axis", {kv, qv, aux}, &rp, ceilDiv(rp.n, 256));
         }
         // joint layout is [B][img T rows][txt Tc rows], so the batch stride is TT*d
         BufRef qall = allocF((uint64_t)B * TT * d);
@@ -1615,8 +1907,9 @@ BufRef ditForward(const DitCfg& c, Slot& slot, Slot& misc, const BufRef& imgIn, 
             } rp{T * heads * hd / 2, heads, hd, 1u, 1u, gridW, h0, h0 + h1, h0, h1, h2, 10000.0f};
             BufRef qv = viewBytes(qn, (uint64_t)bb * TT * d * 4);
             BufRef kv = viewBytes(kn, (uint64_t)bb * TT * d * 4);
-            disp("rope_axis", {qv, kv}, &rp, ceilDiv(rp.n, 256));
-            disp("rope_axis", {kv, qv}, &rp, ceilDiv(rp.n, 256));
+            BufRef aux = allocF(16);  // unused in grid mode, but rope_axis declares three bindings
+            disp("rope_axis", {qv, kv, aux}, &rp, ceilDiv(rp.n, 256));
+            disp("rope_axis", {kv, qv, aux}, &rp, ceilDiv(rp.n, 256));
         }
         BufRef a = attention(qn, kn, v, B, TT, TT, d, heads, nullptr, 0);
         BufRef gm = gelu(mlp, (uint64_t)B * TT * (uint64_t)(4 * d));
@@ -1684,6 +1977,7 @@ RunResult run(const GenParams& p, const std::string& ditPath, const std::string&
               const ProgressFn& onProgress) {
     RunResult res;
     auto tStart = Clock::now();
+    gRes = ResidentWeights();
     try {
         uint32_t W = p.width, H = p.heightOrWidth();
         if (W % 16 || H % 16) fail("canvas must be a multiple of 16 for a patch-2 DiT");
@@ -1715,34 +2009,41 @@ RunResult run(const GenParams& p, const std::string& ditPath, const std::string&
 
         if (!ofc::sdxl::ensureDevice(p.spvDir, err)) fail(err);
 
+        // A quantised DiT is loaded into VRAM up front, as much of it as fits; the rest streams
+        // per block. The original fp8 shards keep the plain streaming path.
+        //
+        // Activations stay device-local by default. Host-visible pools are not free here: this
+        // driver counts them against the same budget, and 2.5 GB of them cost 1.7 GB of
+        // device-local memory (6.06 -> 4.31 GB measured), which is exactly the trade the W4
+        // weights cannot afford. INFERVK_FLUX_HOST_ACT=1 restores the old host-RAM behaviour.
+        const bool forceStream = std::getenv("INFERVK_FLUX_STREAM") != nullptr;
+        const bool quant = quantizedDit(gDit);
+        bool resident = quant && !forceStream;
+        bool hostAct = std::getenv("INFERVK_FLUX_HOST_ACT") != nullptr;
         uint64_t stepMB = p.stepMb ? p.stepMb : 1536;
         uint64_t scratchMB = p.scratchMb ? p.scratchMb : 1024;
-        G.eng.initArenas(stepMB << 20, scratchMB << 20);
+        G.eng.initArenas(stepMB << 20, scratchMB << 20, hostAct);
         gStepScratch.clear();  // a new run gets a fresh scratch arena; old BufRefs are stale
-        ofc::sdxl::resetParamArena(768ull << 20);
-
-        // the biggest block decides the weight-slot size
-        uint64_t blockBytes = 0, cur = 0;
-        int curBlock = -1;
-        for (auto& kv : gDit.map) {
-            const std::string& n = kv.first;
-            size_t p1 = n.find('.');
-            if (p1 == std::string::npos) continue;
-            std::string head = n.substr(0, p1);
-            size_t p2 = n.find('.', p1 + 1);
-            if (p2 == std::string::npos) continue;
-            if (head != "double_blocks" && head != "single_blocks" && head != "joint_blocks") continue;
-            int idx = std::atoi(n.substr(p1 + 1, p2 - p1 - 1).c_str());
-            if (idx != curBlock) {
-                blockBytes = std::max(blockBytes, cur);
-                cur = 0;
-                curBlock = idx;
-            }
-            uint64_t nel = numelOf(*kv.second.t);
-            bool f32 = kv.second.t->dtype != "F8_E4M3" || kv.second.t->shape.size() <= 1;
-            cur += (f32 ? nel * 4 : nel) + 256;  // + alignment padding, mirrors slotLoad()
+        ofc::sdxl::resetParamArena(768ull << 20, hostAct);
+        // How much of the checkpoint may go resident. The reported heap (7936 MB) is not what the
+        // driver hands out: three separate probes put the ceiling at ~6.0-6.2 GB, because the
+        // desktop, the staging rings and every host-visible pool are charged against the same
+        // budget. Leave 1.5 GB of headroom on top of the arenas already allocated, so a later
+        // download staging or slot growth cannot fail.
+        uint64_t usable = G.eng.deviceLocalMb() > 1536 ? (G.eng.deviceLocalMb() - 1536) << 20 : 0;
+        uint64_t arenaBytes = (stepMB + scratchMB + 768) << 20;
+        uint64_t poolCap = usable > arenaBytes + (512ull << 20) ? usable - arenaBytes - (512ull << 20) : 0;
+        if (resident && !loadResidentWeights(gDit, poolCap)) {
+            std::printf("[resident] no usable device-local room for the W4A16 weights; "
+                        "streaming every block\n");
+            resident = false;
         }
-        blockBytes = std::max(blockBytes, cur);
+
+        // The biggest block decides the weight-slot size. The slot is shared with the T5 stack
+        // (its encoder block runs ~184 MB of fp8 weights, slightly more than a Flux double block),
+        // so both sources are measured — sizing on the DiT alone left T5 one MB short.
+        uint64_t blockBytes = resident ? (256ull << 20) : 0;
+        if (!resident) blockBytes = std::max(biggestBlock(gDit), biggestBlock(gT5));
         Slot slot, miscIn, miscOut, miscFin;
         slotInit(slot, blockBytes);
         slotInit(miscIn, 96ull << 20);
@@ -2111,6 +2412,11 @@ RunResult run(const GenParams& p, const std::string& ditPath, const std::string&
             }
         }
         if (p.shouldCancel && p.shouldCancel()) fail("cancelled");
+        if (gRes.active) {
+            // The sampler is done with the DiT. Hand VRAM back before the VAE asks for its
+            // own ~3 GB step arena; the host-side latent vectors are unaffected.
+            releaseResident();
+        }
         report(onProgress, Progress::Kind::Decode, steps, steps, 0.88, 0.0, "vae decode");
         auto tD0 = Clock::now();
         GenParams pp = p;
