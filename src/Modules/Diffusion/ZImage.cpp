@@ -107,6 +107,65 @@ void copyF(const BufRef& dst, const BufRef& src, uint64_t floats) {
     copyNd(dst, src, (uint32_t)floats, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0);
 }
 
+// ZIMAGE_DEBUG stage probe. The copy into a persistent scratch buffer is *recorded* here and the
+// read-back happens after waitStep(): a mid-step downloadNow returns memory the queued dispatches
+// have not written yet, so it silently reports the previous step's contents.
+void writeFloatFile(const char* path, const std::vector<float>& v);
+
+struct ProbeSlot {
+    std::string tag;
+    BufRef buf{};
+    bool dump = false;
+};
+std::vector<ProbeSlot>& probeSlots() {
+    static std::vector<ProbeSlot> v;
+    return v;
+}
+
+void dbgRms(const char* tag, const BufRef& b) {
+    static const bool verbose = std::getenv("ZIMAGE_DEBUG") != nullptr;
+    if (!verbose) return;
+    const uint64_t take = std::min<uint64_t>(b.size / 4, 4096);
+    if (!take) return;
+    BufRef dst{};
+    for (auto& p : probeSlots())
+        if (p.tag == tag) dst = p.buf;
+    if (!dst.buf) {
+        dst = gpu::gScratchAlloc(take * 4);
+        probeSlots().push_back(ProbeSlot{tag, dst, false});
+    }
+    copyNd(dst, b, (uint32_t)take, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0);
+}
+
+// ZIMAGE_DUMP=<dir>: stage a full activation into the scratch arena and write it to <dir>/<tag>.f32
+// after waitStep(). Used to diff the GPU forward against an independent CPU reference.
+void dbgDump(const char* tag, const BufRef& b, uint64_t floats) {
+    static const char* dir = std::getenv("ZIMAGE_DUMP");
+    if (!dir) return;
+    const uint64_t take = std::min<uint64_t>(b.size / 4, floats);
+    if (!take) return;
+    BufRef dst = gpu::gScratchAlloc(take * 4);
+    copyNd(dst, b, (uint32_t)take, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0);
+    probeSlots().push_back(ProbeSlot{std::string(dir) + "/" + tag + ".f32", dst, true});
+}
+
+void dbgFlushProbes() {
+    for (auto& p : probeSlots()) {
+        const uint64_t take = p.buf.size / 4;
+        std::vector<float> tmp((size_t)take);
+        download(p.buf, tmp.data(), take * 4);
+        if (p.dump) {
+            writeFloatFile(p.tag.c_str(), tmp);
+            continue;
+        }
+        double s = 0.0;
+        for (float v : tmp) s += (double)v * (double)v;
+        std::printf("z-image probe: %-24s rms %10.4f  n=%llu\n", p.tag.c_str(), std::sqrt(s / (double)take),
+                    (unsigned long long)take);
+    }
+    std::fflush(stdout);
+}
+
 struct EwPc {
     uint32_t n, d0, d1, d2, d3;
     uint32_t as0, as1, as2, as3;
@@ -125,9 +184,12 @@ void ew2(const BufRef& c, const BufRef& a, const BufRef& b, uint32_t rows, uint3
     G.eng.dispatch("ew2", {c, a, b}, &pc, ceilDiv((uint32_t)(rows * cols), 256), 1, 1);
 }
 
+// A Linear output needs the bias broadcast along the FEATURE axis: out[r][c] += bias[c].
+// `bias_add.comp` is the NCHW conv helper (x[i] += b[i / P], i.e. channel = row), so using it here
+// added bias[row] to every feature of that row and read past the end of the bias vector once
+// rows > bias length. The generic elementwise op with a row-broadcast operand is the correct form.
 void biasAdd(const BufRef& x, const BufRef& b, uint32_t rows, uint32_t cols) {
-    struct PC { uint32_t C, P; } pc{rows, cols};
-    G.eng.dispatch("bias_add", {x, b}, &pc, ceilDiv(rows * cols, 256), 1, 1);
+    ew2(x, x, b, rows, cols, 0, false, true);
 }
 
 void rmsnorm(const BufRef& x, const BufRef& w, const BufRef& y, uint32_t rows, uint32_t d, float eps = 1e-5f) {
@@ -224,11 +286,11 @@ struct Transformer {
                 m.rowBytes = (uint64_t)(m.cols / 256) * ggmlTypeBlockBytes(t.type);
                 std::vector<uint8_t> raw;
                 if (!gg.readRaw(t, raw)) fail("short read " + t.name);
-                m.buf = G.paramArena.alloc(align256(raw.size()));
+                m.buf = gpu::allocParam(align256(raw.size()));
                 upload(m.buf, raw.data(), raw.size());
             } else {
                 std::vector<float> f = gg.readFloat(t.name);
-                m.buf = G.paramArena.alloc(align256((uint64_t)f.size() * 4));
+                m.buf = gpu::allocParam(align256((uint64_t)f.size() * 4));
                 upload(m.buf, f.data(), (uint64_t)f.size() * 4);
             }
             w[t.name] = m;
@@ -250,11 +312,19 @@ BufRef linear(const Transformer& tr, const BufRef& x, const std::string& prefix,
 BufRef attention(Transformer& tr, const BufRef& q, const BufRef& k, const BufRef& v, uint32_t T, uint32_t validLen) {
     constexpr uint32_t heads = 30, hd = 128, C = heads * hd;
     BufRef out = allocF((uint64_t)T * C);
-    BufRef mask = allocF((uint64_t)T * T);
-    std::vector<float> mb((size_t)T * T, 0.0f);
-    for (uint32_t i = 0; i < T; i++)
-        for (uint32_t j = validLen; j < T; j++) mb[(size_t)i * T + j] = -1e30f;
-    upload(mask, mb.data(), mb.size() * 4);
+    // The reference builds `attn_mask` only when the batch is ragged; with batch=1 every item is
+    // the longest, so `_build_unified_sequence` returns None and the pad tokens are attended as
+    // ordinary keys. Masking them (the old behaviour) is a different function than the one the
+    // checkpoint was trained with, so only build a bias when the caller really wants one.
+    const bool padMask = validLen < T;
+    BufRef mask{};
+    if (padMask) {
+        mask = allocF((uint64_t)T * T);
+        std::vector<float> mb((size_t)T * T, 0.0f);
+        for (uint32_t i = 0; i < T; i++)
+            for (uint32_t j = validLen; j < T; j++) mb[(size_t)i * T + j] = -1e30f;
+        upload(mask, mb.data(), mb.size() * 4);
+    }
 
     constexpr uint32_t chunk = 1;  // T^2 scores dominate; one head at a time keeps the step arena bounded
     // `out` and `mask` stay live across all heads; everything allocated after this mark is
@@ -273,8 +343,10 @@ BufRef attention(Transformer& tr, const BufRef& q, const BufRef& k, const BufRef
         copyNd(kp, viewBytes(k, (uint64_t)h0 * hd * 4), hd, T, hc, 1, 1, hd, T * hd, hc * T * hd, 1, C, hd, T * C, 1.0f);
         copyNd(vp, viewBytes(v, (uint64_t)h0 * hd * 4), hd, T, hc, 1, 1, hd, T * hd, hc * T * hd, 1, C, hd, T * C, 1.0f);
         gemmF32(qp, kp, S, T, T, hd, hc, T * hd, T * hd, T * T);
-        struct PC { uint32_t heads, tq, tk, hstride; } ab{hc, T, T, 0};
-        G.eng.dispatch("attn_bias", {S, mask}, &ab, hc * T * T / 256 + 1, 1, 1);
+        if (padMask) {
+            struct PC { uint32_t heads, tq, tk, hstride; } ab{hc, T, T, 0};
+            G.eng.dispatch("attn_bias", {S, mask}, &ab, hc * T * T / 256 + 1, 1, 1);
+        }
         softmax(S, P, hc * T, T);
         gemmNn(P, vp, O, T, hd, T, hc, T * T, T * hd, T * hd);
         copyNd(viewBytes(out, (uint64_t)h0 * hd * 4), O, hd, T, hc, 1, 1, C, hd, T * C, 1, hd, T * hd, hc * T * hd);
@@ -343,7 +415,10 @@ BufRef block(const BlockCtx& c, const BufRef& x) {
     rmsnorm(k, tr.get(p + ".attention.k_norm.weight").buf, k, c.T * heads, hd);
     ropeQKV(q, k, c.aux, c.T, heads);
 
-    BufRef a = attention(tr, q, k, v, c.T, c.valid);
+    // The reference never masks with batch=1: `_build_unified_sequence` only allocates an
+    // `attn_mask` when the batch is ragged, so the pad tokens are ordinary keys. Pass T so the
+    // pad columns take part in the softmax exactly as they do in diffusers.
+    BufRef a = attention(tr, q, k, v, c.T, c.T);
     // Z-Image flattens the heads and then applies attention.out; this projection is not biasless
     // by mistake in the checkpoint, it simply has no bias tensor.
     a = linear(tr, a, p + ".attention.out", c.T, false);
@@ -416,6 +491,10 @@ std::vector<float> patchifyLatent(const std::vector<float>& lat, uint32_t Hlat, 
 }
 
 // Inverse of patchifyLatent, fused with the Euler update so no second scratch vector is needed.
+// Rectified-flow / FlowMatchEulerDiscrete: the reference pipeline negates the raw network output
+// (noise_pred = -noise_pred) and the scheduler then does x += (sigma_next - sigma) * (-V). With
+// dt = sigma_next - sigma_cur < 0 that is equivalent to x -= dt * V, which is this line. The
+// network's raw output points toward the noise, so integrating with the negative dt removes it.
 void updateLatent(std::vector<float>& lat, const std::vector<float>& pred, float dt, uint32_t Hlat, uint32_t Wlat) {
     const uint32_t Htok = Hlat / 2, Wtok = Wlat / 2;
     for (uint32_t y = 0; y < Htok; y++) {
@@ -515,7 +594,9 @@ void makeAux(std::vector<uint32_t>& aux, uint32_t tokens, uint32_t valid, uint32
         // block as the reference's [caption, image] order.
         const uint32_t imageLen = Htok * Wtok;
         const uint32_t imageTokens = imageLen + ((32 - imageLen % 32) % 32);
-        const uint32_t imageTimeOffset = capPadded;  // padded image block length
+        // Reference: caption pos_start=(1,0,0), image pos_start=(cap_len_padded + 1, 0, 0).
+        // Both blocks are 1-based, so the image's time axis starts one past the padded caption.
+        const uint32_t imageTimeOffset = capPadded + 1;
         for (uint32_t f = 0; f < 1; f++)
             for (uint32_t h = 0; h < Htok; h++)
                 for (uint32_t w = 0; w < Wtok; w++, at++) {
@@ -523,11 +604,11 @@ void makeAux(std::vector<uint32_t>& aux, uint32_t tokens, uint32_t valid, uint32
                     if (idx < valid) set(at, imageTimeOffset + f, h, w);
                 }
         const uint32_t captionRows = tokens > imageTokens ? tokens - imageTokens : 0;
-        for (uint32_t i = 0; i < captionRows; i++) set(imageTokens + i, i, 0, 0);
+        for (uint32_t i = 0; i < captionRows; i++) set(imageTokens + i, 1 + i, 0, 0);
     } else if (Htok != 0) {
-        // Standalone image block: time starts after the (conceptual) caption block, matching the
-        // reference's `pos_start=(cap_len + 1, 0, 0)` for the image.
-        const uint32_t capBlock = capPadded;
+        // Standalone image block: time starts one past the (conceptual) padded caption block,
+        // matching the reference's `pos_start=(cap_len + 1, 0, 0)` for the image.
+        const uint32_t capBlock = capPadded + 1;
         for (uint32_t f = 0; f < 1; f++)
             for (uint32_t h = 0; h < Htok; h++)
                 for (uint32_t w = 0; w < Wtok; w++, at++) {
@@ -535,8 +616,8 @@ void makeAux(std::vector<uint32_t>& aux, uint32_t tokens, uint32_t valid, uint32
                     if (idx < valid) set(at, capBlock + f, h, w);
                 }
     } else {
-        // Standalone caption block: positions along the time axis, matching `pos_start=(0,0,0)`.
-        for (uint32_t i = 0; i < capPadded; i++) set(i, i, 0, 0);
+        // Standalone caption block: `pos_start=(1, 0, 0)`, so token i sits at time i + 1.
+        for (uint32_t i = 0; i < capPadded; i++) set(i, 1 + i, 0, 0);
     }
 }
 
@@ -580,6 +661,7 @@ BufRef transformerForward(Transformer& tr, const BufRef& latents, const BufRef& 
 
     BufRef t = allocF(adalnHost.size() * 4);
     upload(t, adalnHost.data(), adalnHost.size() * 4);
+    dbgRms("adaln(t_embedder)", t);
 
     BufRef x = allocF((uint64_t)imageTokens * C);
     {
@@ -596,6 +678,8 @@ BufRef transformerForward(Transformer& tr, const BufRef& latents, const BufRef& 
     std::vector<float> padC = tr.gg.readFloat("x_pad_token");
     if (padC.size() != C) fail("bad x_pad_token");
     fillRows(x, padC, imageLen, imagePad, C);
+    dbgRms("x embed", x);
+    dbgDump("x_embed", x, (uint64_t)imageTokens * C);
 
     BufRef capIn = allocF((uint64_t)capTokens * 2560);
     {
@@ -620,12 +704,16 @@ BufRef transformerForward(Transformer& tr, const BufRef& latents, const BufRef& 
     std::vector<float> capPadTok = tr.gg.readFloat("cap_pad_token");
     if (capPadTok.size() != C) fail("bad cap_pad_token");
     fillRows(ce, capPadTok, capValid, capPad, C);
-    dbg("cap embed");
+    dbgRms("cap embed", ce);
 
+    // The 30-layer unified stack lays the sequence out as [image, caption]. The reference offsets the
+    // image block's RoPE *time* by the padded CAPTION length so image and caption stay adjacent in
+    // position space; passing the padded IMAGE length here (the old bug) pushed the image ~1000
+    // positions past the caption and wrecked the cross-attention conditioning.
     std::vector<uint32_t> auxImg, auxCap, auxUni;
     makeAux(auxImg, imageTokens, imageLen, capTokens, capValid, Htok, Wtok, false);
     makeAux(auxCap, capTokens, capValid, capTokens, capValid, 0, 0, false);
-    makeAux(auxUni, total, imageLen + capValid, imageTokens, capValid, Htok, Wtok, true);
+    makeAux(auxUni, total, imageLen + capValid, capTokens, capValid, Htok, Wtok, true);
     BufRef auxIB = allocF(auxImg.size() * 4), auxCB = allocF(auxCap.size() * 4), auxUB = allocF(auxUni.size() * 4);
     upload(auxIB, auxImg.data(), auxImg.size() * 4);
     upload(auxCB, auxCap.data(), auxCap.size() * 4);
@@ -643,6 +731,8 @@ BufRef transformerForward(Transformer& tr, const BufRef& latents, const BufRef& 
         G.eng.stepArena().rewind(blockMark);
         dbg((std::string("noise refiner ") + std::to_string(i)).c_str());
     }
+    dbgRms("after noise refiner", x);
+    dbgDump("x_refiner", x, (uint64_t)imageTokens * C);
     for (int i = 0; i < 2; i++) {
         std::string p = "context_refiner." + std::to_string(i);
         BlockCtx bc{tr, capTokens, capValid, auxCB, nullptr, p};
@@ -651,10 +741,14 @@ BufRef transformerForward(Transformer& tr, const BufRef& latents, const BufRef& 
         G.eng.stepArena().rewind(blockMark);
         dbg((std::string("context refiner ") + std::to_string(i)).c_str());
     }
+    dbgRms("after ctx refiner", ce);
 
     BufRef uni = allocF((uint64_t)total * C);
     copyNd(uni, x, C, imageTokens, 1, 1, 1, C, 0, 0, 1, C, 0, 0);
     copyNd(viewBytes(uni, (uint64_t)imageTokens * C * 4), ce, C, capTokens, 1, 1, 1, C, 0, 0, 1, C, 0, 0);
+    dbgRms("unified [img|cap]", uni);
+    dbgDump("ce", ce, (uint64_t)capTokens * C);
+    dbgDump("uni0", uni, (uint64_t)total * C);
 
     blockMark = G.eng.stepArena().used();
     for (int i = 0; i < 30; i++) {
@@ -663,20 +757,35 @@ BufRef transformerForward(Transformer& tr, const BufRef& latents, const BufRef& 
         BufRef out = block(bc, uni);
         copyF(uni, out, (uint64_t)total * C);
         G.eng.stepArena().rewind(blockMark);
-        if (i == 0 || i == 29) dbg((std::string("layer ") + std::to_string(i)).c_str());
+        if (i == 0 || i == 9 || i == 19 || i == 29) {
+            char tag[48];
+            std::snprintf(tag, sizeof tag, "after layer %d", i);
+            dbgRms(tag, uni);
+        }
     }
 
     BufRef fn = allocF((uint64_t)total * C);
     layernorm(uni, fn, total, C, 1e-6f);
+    dbgDump("uni29", uni, (uint64_t)total * C);
+    dbgDump("fn", fn, (uint64_t)total * C);
     // FinalLayer.adaLN_modulation is Sequential(SiLU(), Linear(...)); the block modulations are
     // plain Linear layers. Applying the activation here avoids a systematic output-scale error.
     BufRef tAct = allocF(adalnHost.size());
-    unary(tAct, t, (uint32_t)adalnHost.size(), 2);
+    // unary(x, y, ...) reads x and writes y — the arguments were reversed here, so the SiLU was
+    // computed from uninitialised arena memory and written back over `t`, while `tAct` kept stale
+    // data. The block FFN SiLU is in-place (`unary(w1, w1, ...)`) which is why it never showed.
+    unary(t, tAct, (uint32_t)adalnHost.size(), 2);
     BufRef scale = linear(tr, tAct, "final_layer.adaLN_modulation.1", 1, true);
     addConst(scale, C, 1.0f);
+    dbgDump("fscale", scale, C);
     BufRef fscaled = allocF((uint64_t)total * C);
     ew2(fscaled, fn, scale, total, C, 1, false, true);
+    dbgRms("final fn", fn);
+    dbgRms("final scale", scale);
+    dbgRms("final fscaled", fscaled);
     BufRef out = linear(tr, fscaled, "final_layer.linear", total, true);
+    dbgRms("final velocity", out);
+    dbgDump("final_out", out, out.size / 4);
     dbg("final");
     return viewBytes(out, 0, (uint64_t)imageLen * 64 * 4);
 }
@@ -754,16 +863,34 @@ bool run(const GenParams& in, const ProgressFn& onProgress, RunResult& res) {
 
         static const bool verbose = std::getenv("ZIMAGE_DEBUG") != nullptr;
         const int steps = std::max(1, p.steps);
+        // Match the diffusers Z-Image pipeline exactly: base sigmas linspace(1, 1/N, N) with a
+        // resolution-dependent *exponential* time-shift (mu from calculate_shift), not a fixed
+        // linear shift. The shifted sigmas feed both the ODE step and the timestep embedder.
+        const uint32_t imageSeqLen = (Hlat / 2) * (Wlat / 2);
+        const double m = (1.15 - 0.5) / (4096.0 - 256.0);
+        const double mu = imageSeqLen * m + (0.5 - m * 256.0);
+        const double emu = std::exp(mu);
+        // Reference: sigmas = time_shift(mu, 1.0, base) where base = linspace(1, 1/N, N); the
+        // exponential shift is exp(mu)/(exp(mu) + (1/t - 1) ** 1.0). The exponent is 1.0 (the
+        // scheduler's sigma arg), NOT 3 — 3 collapses the schedule to ~0.004 far too fast.
         std::vector<float> sig(steps + 1);
+        // linspace(1, 1/N, N); the step is precomputed so --steps 1 does not evaluate 0/0.
+        const double baseStep = steps > 1 ? (1.0 - 1.0 / steps) / (steps - 1) : 0.0;
         for (int i = 0; i < steps; i++) {
-            double s = 1.0 - (double)i * (1.0 - 1.0 / steps) / (steps - 1);
-            sig[i] = (float)(3.0 * s / (1.0 + 2.0 * s));
+            double s = 1.0 - (double)i * baseStep;
+            sig[i] = (float)(emu / (emu + (1.0 / s - 1.0)));
         }
         sig[steps] = 0.0f;
 
         for (int i = 0; i < steps; i++) {
             auto tStep = std::chrono::steady_clock::now();
             std::vector<float> adaln = timestepEmbed(sig[i], tr);
+            if (const char* dd = std::getenv("ZIMAGE_DUMP")) {
+                if (i == 0) {
+                    writeFloatFile((std::string(dd) + "/lat_in.f32").c_str(), latPatch);
+                    writeFloatFile((std::string(dd) + "/adaln.f32").c_str(), adaln);
+                }
+            }
             const uint32_t capValid = (uint32_t)(capPos.size() / 2560);
             const uint32_t capPad = (32 - capValid % 32) % 32;
             const uint32_t capTokens = capValid + capPad;
@@ -778,6 +905,7 @@ bool run(const GenParams& in, const ProgressFn& onProgress, RunResult& res) {
                 BufRef out = transformerForward(tr, latB, capB, capValid, adaln, Hlat, Wlat);
                 G.eng.endStep();
                 G.eng.waitStep();
+                dbgFlushProbes();
                 predPos.resize(out.size / 4);
                 download(out, predPos.data(), out.size);
             }
@@ -798,12 +926,20 @@ bool run(const GenParams& in, const ProgressFn& onProgress, RunResult& res) {
             }
 
             if (verbose) {
-                double l2 = 0, p2 = 0;
+                double l2 = 0, p2 = 0, dot = 0;
                 for (float v : lat) l2 += v * v;
                 for (float v : predPos) p2 += v * v;
-                std::printf("z-image step %d: sigma %.4f dt %.4f lat_rms %.4f pred_rms %.4f\n", i,
-                            sig[i], sig[i + 1] - sig[i], std::sqrt(l2 / lat.size()),
-                            std::sqrt(p2 / std::max<size_t>(1, predPos.size())));
+                // latPatch is in the same (token, patch, channel) order as predPos; dotting `lat`
+                // against `predPos` directly would compare two different permutations.
+                const size_t n = std::min(latPatch.size(), predPos.size());
+                for (size_t k = 0; k < n; k++) dot += (double)latPatch[k] * (double)predPos[k];
+                const double lr = std::sqrt(l2 / lat.size()), pr = std::sqrt(p2 / std::max<size_t>(1, predPos.size()));
+                // Flow matching: x_t = (1-s)*x0 + s*eps, and the network should emit v = x0 - eps,
+                // i.e. a velocity ANTI-correlated with the noise. A positive correlation means the
+                // forward pass is returning -v and the sampler walks away from the manifold.
+                const double corr = (lr > 0 && pr > 0) ? dot / ((double)n * lr * pr) : 0.0;
+                std::printf("z-image step %d: sigma %.4f dt %.4f lat_rms %.4f pred_rms %.4f corr(lat,pred) %+.3f\n",
+                            i, sig[i], sig[i + 1] - sig[i], lr, pr, corr);
                 std::fflush(stdout);
             }
             float dt = sig[i + 1] - sig[i];
@@ -818,11 +954,15 @@ bool run(const GenParams& in, const ProgressFn& onProgress, RunResult& res) {
 
         std::printf("z-image: sampling done, releasing transformer weights\n");
         std::fflush(stdout);
+        if (const char* dd = std::getenv("ZIMAGE_DUMP"))
+            writeFloatFile((std::string(dd) + "/lat_out.f32").c_str(), lat);
         const std::string deviceName = G.eng.deviceName();
         report(onProgress, Progress::Kind::Decode, 0, 0, 0.93, "decoding VAE");
         // Keep the engine alive: the shared VAE decoder re-initialises its own arenas and needs a
         // live VkDevice. Only the 3.89 GB transformer pool has to go before it asks for ~3 GB.
         G.paramArena.destroy();
+        for (auto& a : G.paramSpillArenas) a.destroy();
+        G.paramSpillArenas.clear();
         std::printf("z-image: weights released, decoding VAE\n");
         std::fflush(stdout);
         // The shared decoder takes *latent* geometry, not canvas pixels; Flux passes Hl/Wl here too.
