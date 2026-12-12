@@ -19,7 +19,10 @@ set_property(CACHE INFERVK_PRODUCT PROPERTY STRINGS VK ROC)
 
 set(_p_name_VK  "InferVK")
 set(_p_bin_VK   "infervk")
-set(_p_ver_VK   "0.4.6")
+# 0.4.6 was the shipped spelling but has PATCH=6, which the quaternary dial cannot express.
+# 0.5.2 is the same rev (0*32+5*4+2 = 0*32+4*4+6 = 22): a normalisation of that release, not a
+# new one. See CHANGELOG 0.5.2 and VERSIONING.md §11.
+set(_p_ver_VK   "0.5.2")
 set(_p_stage_VK "banked")
 set(_p_flare_VK 1)          # last release was bit-exact refactoring; set per release
 
@@ -67,8 +70,9 @@ if(_maj GREATER_EQUAL _pool_len)
 endif()
 list(GET _pool_${INFERVK_PRODUCT} ${_maj} INFERVK_GENERATION)
 
-# Generation 0 keeps decimal numbering (VERSIONING.md §11): 0.4.6 has PATCH=6, which the
-# quaternary dial cannot express. Everything else must fit the radix.
+# Generation 0 may carry a decimal PATCH (VERSIONING.md §11) for legacy releases such as the
+# old 0.4.6 spelling; the radix check is skipped there. Generation 0 release strings written
+# from now on should still fit the dial (0.5.2 over 0.4.6). Everything else must fit the radix.
 if(NOT _maj EQUAL 0)
     if(_min GREATER 7)
         message(FATAL_ERROR "${INFERVK_PRODUCT_NAME} ${_ver}: MINOR is octal, max 7")

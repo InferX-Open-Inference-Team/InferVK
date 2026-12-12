@@ -3,6 +3,44 @@
 All notable changes to InferVK. The project is pre-1.0; the format follows
 [Keep a Changelog](https://keepachangelog.com/) and versions are approximate.
 
+## 0.5.2 "Etna" — F1 · 2026-12-12
+
+> Version-string normalisation: `0.4.6` shipped with `PATCH=6`, which the quaternary dial
+> (VERSIONING.md §3) cannot express. `0.5.2` is the **same release** (`rev = 22` both ways:
+> `0*32+4*4+6 = 0*32+5*4+2`), written in legal dial form. No behaviour change is implied by
+> the rename itself; the shipped tag `v0.4.6` still points at `a25c64d`.
+> 版本串规范化：`0.4.6` 的 PATCH=6 超出四进制刻度盘；`0.5.2` 是同一版本（`rev` 均为 22）的合法写法。
+
+### Fixed
+
+- **VAE/UNet 2× upsampling used bilinear instead of nearest.** diffusers' `Upsample2D` is
+  `nearest` followed by a 3×3 conv; using bilinear smeared every generated image. Stage-by-stage
+  diff against a torch reference showed error jump from 3e-5 to 2.2e-1 exactly at the first
+  upsampler. `upsample2x.comp` now takes `inx[(oh>>1, ow>>1)]`. Decoder output matches torch to
+  3.9e-6 relative; a 28-step SDXL generation is clean instead of ghostly.
+
+### Added
+
+- **Text→3D pipeline** (`tools/text2d3d.sh`): prompt → SDXL image → TripoSR coarse shape →
+  DINOv3 condition → sparse DiT refine → GLB + 4-view preview, ~6.5 min end-to-end on an RX 580.
+  `tools/triposr_ref.py` is a torch CPU reference for the TripoSR shape prior (ViT-B/16 →
+  triplane transformer → NeRF density), run in two passes to fit the box's RAM.
+  `tools/render_mesh.py` renders GLBs with auto up-axis (the DiT output's long axis is x) and
+  vertex-clustering decimation for the 4 M-face result. `--max-tokens 6000` caps the DiT token
+  budget so busy subjects fit the step arena alongside the resident weights.
+- **main branch completeness.** `main` had drifted into a non-buildable state (CMake referenced
+  uncommitted `DinoV3.cpp`/`ThreeD.cpp`/`spdit_fwd_ref.cpp`, and SparseDit/Mmdit called APIs
+  absent from its headers). Took the complete `src/` tree from `inferroc-clean`, which was a
+  strict superset of main's `src/`; main's own 53 tests/tools were preserved.
+
+### Changed
+
+- `main.cpp` / `server.cpp` / audio+lm front ends no longer hardcode `"0.4.0"` — the version,
+  codename, stage, flare and ash now come from the generated `infervk_product.h` (rendered by
+  `cmake/Product.cmake` from `VERSIONING.md`). `/api/info` reports the full product identity.
+- `HANDOVER.md` §23.7–§23.10 document the TripoSR alignment, the upsampler root cause, the
+  branch situation and the cat text→3D run.
+
 ## 2026-12-07
 
 ### Changed

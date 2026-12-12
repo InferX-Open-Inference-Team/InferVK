@@ -2,7 +2,7 @@
 // Console encoding for the Windows front ends.
 //
 // A zh-CN console defaults to code page 936 (GBK). The engine prints UTF-8, so the middle dot
-// in "InferVK 0.4.6 "Etna" · banked · F1 · ash 684532c" arrives as the two bytes C2 B7 and the
+// in "InferVK 0.5.2 "Etna" · banked · F1 · ash 684532c" arrives as the two bytes C2 B7 and the
 // console renders them as one GBK character: 路. Nothing is wrong with the bytes (a redirect to
 // a file shows the correct text); the console is reading them with the wrong table.
 //
