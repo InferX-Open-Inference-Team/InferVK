@@ -2,14 +2,13 @@ InferVK - source release
 ========================
 
 This archive is the source distribution. It contains the full sources, the web UI,
-the GLSL shaders, the tests/tools and the release-package templates under packaging/.
+the GLSL shaders and the release-package templates under packaging/.
 It does not contain executables or precompiled SPIR-V; build them here.
 
 Build (Windows / Linux / macOS)
 -------------------------------
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
   cmake --build build
-  ctest --test-dir build --output-on-failure
 
 Building the shaders requires glslc (or glslangValidator) from the Vulkan SDK.
 The resulting executables discover shaders at runtime and fall back to compiling
@@ -21,10 +20,10 @@ That writes InferVK-<version>-win64.zip (or -linux.tar.gz / -macos.tar.gz).
 
 A prebuilt binary release contains the same version's executables, launchers,
 web UI, shaders and README.txt. See README.md for usage and CHANGELOG.md for
-the full history. Licensed under GPL-3.0-only; vendored volk is MIT-licensed.
+the full history. Licensed under AGPL-3.0-only; vendored volk is MIT-licensed.
 
 中文
 ----
-这是源码发行包，包含完整源码、WebUI、GLSL 着色器、测试工具和 packaging/ 发行包模板，
+这是源码发行包，包含完整源码、WebUI、GLSL 着色器和 packaging/ 发行包模板，
 不含可执行文件与预编译 SPIR-V。按上面的 cmake 命令构建；构建着色器需要 Vulkan SDK 的
 glslc。构建后运行 `cmake --build build --target package` 即可生成可执行发行包。

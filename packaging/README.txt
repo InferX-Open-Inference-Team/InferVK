@@ -37,7 +37,7 @@ are available: --wm-style shadow (default), invert or frame; the web UI has the
 same selector in the watermark card. See the "Terms" dialog in the web UI for
 watermark, copyright and AI-image safety terms.
 
-Licensed under GPL-3.0-only; see LICENSE. Vendored volk is MIT-licensed.
+Licensed under AGPL-3.0-only; see LICENSE. Vendored volk is MIT-licensed.
 
 中文快速说明
 ------------

@@ -163,65 +163,8 @@ if(INFERVK_BUILD_SERVER)
     endif()
 endif()
 
-# ---- tools: read-only diagnostics ----
-# These four are scratch harnesses, not part of the engine, and they are not tracked, so a fresh
-# checkout may legitimately lack them. Guard on existence instead of failing the whole configure.
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/vkbudget.cpp)
-    add_executable(vkbudget tools/vkbudget.cpp)
-    target_link_libraries(vkbudget PRIVATE infervkcore)
-endif()
-
-# ---- SparseDiT window-partition reference check (CPU only) ----
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/spdit_ref.cpp)
-    add_executable(spdit_ref tools/spdit_ref.cpp)
-    target_link_libraries(spdit_ref PRIVATE infervkcore)
-endif()
-
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/spdit_fwd_ref.cpp)
-    add_executable(spdit_fwd_ref tools/spdit_fwd_ref.cpp)
-    target_link_libraries(spdit_fwd_ref PRIVATE infervkcore)
-endif()
-
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/ggufinfo.cpp)
-    add_executable(ggufinfo tools/ggufinfo.cpp)
-    target_link_libraries(ggufinfo PRIVATE infervkcore)
-endif()
-
-# ---- tests ----
-# Every harness under tests/ is an untracked scratch file, so a checkout may bring none of them.
-# Each target is therefore guarded: a missing test file skips its target instead of breaking the
-# whole configure (which is how a cleaned tree used to fail).
-function(ofc_test name)
-    set(srcs ${ARGN})
-    foreach(s ${srcs})
-        if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${s})
-            message(STATUS "skip ${name}: ${s} not present")
-            return()
-        endif()
-    endforeach()
-    add_executable(${name} ${srcs})
-    target_link_libraries(${name} PRIVATE infervkcore)
-endfunction()
-
-# ---- host-side allocator property test ----
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/lolavamem_test.cpp)
-    add_executable(lolavamem_test tests/lolavamem_test.cpp src/Modules/GPU/lolavamem.cpp)
-    target_include_directories(lolavamem_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-endif()
-
-# ---- audio module: pure CPU, links nothing GPU ----
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/audio_test.cpp)
-    add_executable(audio_test tests/audio_test.cpp src/Modules/Audio/Wav.cpp src/Modules/Audio/Dsp.cpp)
-    target_include_directories(audio_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-endif()
-
-ofc_test(fused_attn_test      tests/fused_attn_test.cpp)
-ofc_test(gemm_q8_bench        tests/gemm_q8_bench.cpp)
-ofc_test(marching_cubes_test  tests/marching_cubes_test.cpp)
-ofc_test(grid_sample_test     tests/grid_sample_test.cpp)
-ofc_test(rope_test            tests/rope_test.cpp)
-ofc_test(im2col_test          tests/im2col_test.cpp)
-ofc_test(shader_cache_test    tests/shader_cache_test.cpp)
+# Diagnostic tools and test harnesses are not shipped in the cloud repository.
+# They are kept out of the tree entirely; see COMMITMENT / VERSIONING for what is released.
 
 # ---- install: binaries plus the GLSL sources the runtime cache compiles on first use ----
 if(INFERVK_BUILD_CLI)
@@ -281,11 +224,13 @@ set(CPACK_SOURCE_PACKAGE_FILE_NAME "InferVK-${PROJECT_VERSION}-src")
 set(CPACK_SOURCE_IGNORE_FILES
     "/\\\\.git/"
     "/\\\\.workbuddy/"
+    "/\\\\.workbuddy-ai/"
     "/build/"
     "/cmake-build-.*/"
     "/output/"
     "/input/"
-    "/tools/tmp/"
+    "/tools/"
+    "/tests/"
     "/shaders$"
     "/bin/"
     "/start-infervk-server\\\\.cmd$"

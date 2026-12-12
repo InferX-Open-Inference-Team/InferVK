@@ -18,7 +18,7 @@ full-checkpoint GGUF/VAE, LoRA naming) and the current known issues.
 
 ## License
 
-InferVK is free software, released under the **GNU General Public License v3.0** (see [LICENSE](LICENSE)).
+InferVK is free software, released under the **GNU Affero General Public License v3.0** (see [LICENSE](LICENSE)).
 
 That means: use it for anything, study and modify it, redistribute it — but if you ship a modified
 version, you must ship the source under the same license. There is no warranty.
@@ -95,7 +95,7 @@ generators:
   `InferVK-<version>-win64.zip` / `-linux.tar.gz` with the executables, launchers, web UI, shaders and
   `README.txt`.
 - **Source** — `cpack --config build/CPackSourceConfig.cmake` produces `InferVK-<version>-src.zip/.tar.gz`
-  with the full sources, GLSL shaders, web UI, tests/tools and `packaging/` templates, minus build products and
+  with the full sources, GLSL shaders, web UI and `packaging/` templates, minus build products and
   local launchers. `packaging/SOURCE.txt` covers the build steps.
 
 Every launcher resolves paths relative to the package root, so it works from any cwd without a source tree.
@@ -121,7 +121,6 @@ verified by reading back the SPIR-V magic, so a partial or corrupt cache is rebu
 `src/Modules/GPU/shaders/manifest.txt` is the single source of truth: CMake generates the build-tree SPIR-V from it,
 the runtime cache uses the same recipes (including the `gemm_nt_q8_v` tile/bias variants) to compile on demand, and
 `install()` ships the GLSL sources under `share/infervk/shaders/`. Adding a shader no longer means editing CMake.
-`shader_cache_test` exercises discovery and first-run compilation without creating a Vulkan device.
 
 ## Usage
 
@@ -429,7 +428,7 @@ claim, and it grants no rights over model weights or over the generated image.
 
 ### Copyright
 
-- **Engine.** InferVK is GPL-3.0-only. The web UI, the wordmark and the bundled font subsets ship under the
+- **Engine.** InferVK is AGPL-3.0-only. The web UI, the wordmark and the bundled font subsets ship under the
   same terms (the font keeps its own Ubuntu Font Licence 1.0, see `webui/fonts/NOTICE.txt`). The wordmark's
   VK is VK red (`#ac162c`); the UI accent stays the earlier `#5586a4`.
 - **Weights.** Third-party, under their own licences (NoobAI-XL is Fair AI Public License, SDXL VAE / CLIP
@@ -533,42 +532,9 @@ webui/        static web front end
 - [ ] Speculative decoding and a paged KV cache
 - [ ] int4 weight variant / Winograd 3×3
 
-## Tools
-
-`tools/costmodel.py` is a GPU-free cost model: it parses the GGUF header, recovers the real conv
-shapes from `comfy.gguf.orig_shape.*` and ranks every node by estimated compute or bandwidth time.
-
-```bash
-python tools/costmodel.py model/noobaiXLNAIXL_vPred10Version-Q8_0.gguf --latent 96
-```
-
-```
-total           4172.4 GFLOP    19.76 GB
-bound         compute
-floor             0.76 s/pass  (rx 580 measured 14.1 s/pass)
-```
-
-That is the mathematical floor for one UNet pass; the gap to 14.1 s is where the optimization work is.
-
-`tools/smoke.sh` rebuilds both targets and exercises every path that does not need a GPU: the CLI
-help/version/usage routes, the cost model, and the HTTP endpoints including the path-traversal guard.
-
-`tools/stress.sh` is the GPU matrix for img2img / inpaint (roundtrip PSNR, denoise ladder, mask
-feathers, 20-run step-time drift). It launches real generations, so run it yourself and watch the
-desktop — a device-local request the driver cannot satisfy takes the whole session down:
-
-```bash
-tools/stress.sh -m E:/ofc-data/noobai -i output/yae_miko.png -M input/mask.png
-```
-
-`build/audio_test.exe` is the GPU-free audio check: PCM roundtrips, resample distortion, FFT vs
-direct convolution, fade/normalise/trim values, spectrogram peak. Every line prints PASS/FAIL and
-the exit code is non-zero on a failure.
-
-
 ## Weight licensing
 
-InferVK's own code is GPL-3.0-only, but that says nothing about the weights you generate with. The
+InferVK's own code is AGPL-3.0-only, but that says nothing about the weights you generate with. The
 checkpoints the project targets carry their own terms — **NoobAI-XL is under the Fair AI Public
 License (faipl-1.0-sd)**, the SDXL VAE and the CLIP text encoders come from Stability AI's
 open weights, and any LoRA you load may differ again.

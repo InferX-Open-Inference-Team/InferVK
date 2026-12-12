@@ -53,3 +53,8 @@ tools/__pycache__/
 .tmp-nb/
 build-roc/
 portfolio/
+
+# cloud repository ships source + docs only; local diagnostics stay untracked
+tools/
+tests/
+.workbuddy-ai/
