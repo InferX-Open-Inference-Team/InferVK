@@ -27,7 +27,8 @@ using GTPtr = std::shared_ptr<GTensor>;
 
 struct GContext {
     Engine eng;
-    Arena paramArena;      // persistent weights
+    Arena paramArena;      // persistent weights (primary chunk of the pool)
+    std::vector<Arena> paramSpillArenas;  // remaining chunks for pools that cross the single-allocation ceiling
     Arena paramGradArena;  // persistent weight grads
     Arena scratchArena;    // persistent small buffers (positions, masks, partials...)
     std::vector<GTPtr> tape;
@@ -45,6 +46,9 @@ extern GContext G;
 void gInit(const std::string& spvDir);
 void gResizeScratch(uint64_t bytes);
 void gShutdown();
+// Allocates a persistent weight from the chunked pool: primary arena first, spilling into the
+// second arena once the primary crosses the ~4 GiB single-allocation ceiling (WDDM/RX 580).
+BufRef allocParam(uint64_t bytes);
 uint64_t gNumelOf(const Shape& s);
 
 // device-side hyperparameter buffer

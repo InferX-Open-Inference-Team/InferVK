@@ -265,7 +265,10 @@ struct LmModel::Impl {
     bool uploadMat(Mat& m) {
         if (m.vram || !m.t) return true;
         const uint64_t bytes = payloadBytes(m, m.rows);
-        m.dev = G.paramArena.alloc(align256(bytes));
+        // allocParam() spreads across the 2 GiB primary arena and the spill arenas; calling
+        // G.paramArena.alloc() directly caps every resident model at 2 GiB no matter how much room
+        // the pool has. Qwen3-4B (2.4 GB of tensors) hit that wall 14 MB in.
+        m.dev = gpu::allocParam(align256(bytes));
         hostRaw.resize((size_t)m.t->nbytes);
         if (!gguf.readRaw(*m.t, hostRaw)) {
             lastErr = "read failed: " + m.name;
@@ -280,7 +283,7 @@ struct LmModel::Impl {
                 hostS[(size_t)b] = halfToFloat((uint16_t)(blk[0] | (blk[1] << 8)));
                 std::memcpy(hostQ.data() + b * 32, blk + 2, 32);
             }
-            m.aux = G.paramArena.alloc(align256(ne / 32 * 4));
+            m.aux = gpu::allocParam(align256(ne / 32 * 4));
             G.eng.uploadNow(m.dev, hostQ.data(), ne);
             G.eng.uploadNow(m.aux, hostS.data(), ne / 32 * 4);
         } else if (m.kind == KF16) {
@@ -517,7 +520,14 @@ bool LmModel::Impl::loadTensors(std::string& e) {
 
 bool LmModel::Impl::plan(std::string& e) {
     uint64_t total = 0;
-    auto add = [&](const Mat& m) { total += m.t ? payloadBytes(m, m.rows) : 0; };
+    // A resident Q8_0 mat costs payload + its per-32-block fp32 scales, and uploadMat() allocates
+    // both from G.paramArena. Summing only the payload under-counted the pool by 1/8 of the Q8
+    // footprint, so a model that fit on paper still died with "arena out of memory" a few MB short.
+    auto add = [&](const Mat& m) {
+        if (!m.t) return;
+        total += payloadBytes(m, m.rows);
+        if (m.kind == KQ8) total += align256((uint64_t)m.rows * m.cols / 32 * 4);
+    };
     add(embed);
     if (!tiedHead) add(lmHead);
     for (const Layer& L : layers) {

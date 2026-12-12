@@ -182,12 +182,48 @@ void gInit(const std::string& spvDir) {
     G.eng.init();
     G.eng.loadKernels(spvDir);
     G.eng.initArenas(G.stepBytes, G.scratchBytes);
-    G.paramArena.init(G.eng.device(), G.eng.physDevice(), G.paramBytes, true, false);
+    // RX 580 under WDDM mirrors every device-local allocation in system RAM and fails a single
+    // ~3.8 GB commit even with 4-7 GB free (the mirror is one contiguous commitment). Split the
+    // pool into several smaller arenas so each mirror commit stays small enough to succeed.
+    // The first arena is made larger (2 GB) so a single big tensor (e.g. the embedding table,
+    // ~1 GB quantised) fits inside one arena rather than overflowing it. Each arena is its own
+    // VkBuffer, so dispatches bind whichever chunk a tensor landed in.
+    const uint64_t kBig = 2048ull << 20;   // first arena: holds the largest individual tensor
+    const uint64_t kChunk = 1536ull << 20; // later arenas: stay well under the single-commit ceiling
+    const uint64_t kReserve = 32ull << 20; // covers the cross-arena boundary waste (observed ~1 MB);
+                                            // kept tiny so the system-RAM mirror stays small.
+    // Size the arenas to paramBytes + reserve, not exactly paramBytes: with zero slack a tensor
+    // that just misses an arena boundary is stranded even though total free space is enough.
+    const uint64_t pool = G.paramBytes + kReserve;
+    const uint64_t primary = std::min(pool, kBig);
+    G.paramArena.init(G.eng.device(), G.eng.physDevice(), primary, true, false);
+    G.paramSpillArenas.clear();
+    for (uint64_t remaining = pool - primary; remaining > 0;) {
+        Arena a;
+        const uint64_t take = std::min(kChunk, remaining);
+        a.init(G.eng.device(), G.eng.physDevice(), take, true, false);
+        G.paramSpillArenas.push_back(std::move(a));
+        remaining -= take;
+    }
+    G.paramHostVisible = G.paramArena.hostVisible();
     if (G.allocGradArena) G.paramGradArena.init(G.eng.device(), G.eng.physDevice(), G.paramBytes, true, false);
     G.scratchArena.init(G.eng.device(), G.eng.physDevice(), G.scratchBytes, true, false);
     G.hp = G.scratchArena.alloc(64 * 4);
     float z[64] = {0};
     G.eng.uploadNow(G.hp, z, sizeof z);
+}
+
+BufRef allocParam(uint64_t bytes) {
+    // Primary arena holds the first chunk; overflow lands in the spill arenas. Each is an
+    // independent VkBuffer, so a BufRef from any of them works with any kernel dispatch.
+    if (G.paramArena.used() + bytes <= G.paramArena.cap()) return G.paramArena.alloc(bytes);
+    for (auto& a : G.paramSpillArenas) {
+        if (a.used() + bytes <= a.cap()) return a.alloc(bytes);
+    }
+    uint64_t used = G.paramArena.used(), cap = G.paramArena.cap();
+    for (auto& a : G.paramSpillArenas) { used += a.used(); cap += a.cap(); }
+    throw gpu::OomError(std::string("weight pool exhausted: need ") + std::to_string(bytes) +
+                        " B, pool " + std::to_string(used) + "/" + std::to_string(cap) + " B");
 }
 
 // Re-create the persistent scratch arena when a phase needs a different size.
@@ -209,6 +245,8 @@ void gShutdown() {
     // External arenas hold the VkDevice used to create them. Engine::destroy() tears that device
     // down, so they must be released first; otherwise vkFreeMemory runs on a dead device handle.
     G.paramArena.destroy();
+    for (auto& a : G.paramSpillArenas) a.destroy();
+    G.paramSpillArenas.clear();
     G.paramGradArena.destroy();
     G.scratchArena.destroy();
     G.eng.destroy();
