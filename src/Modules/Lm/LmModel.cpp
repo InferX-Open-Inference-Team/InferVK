@@ -384,7 +384,8 @@ struct LmModel::Impl {
     bool loadTensors(std::string& e);
     bool plan(std::string& e);
     void allocBuffers();
-    bool forward(const int* ids, int m, int pos, std::string& e);
+    bool forward(const int* ids, int m, int pos, bool wantLogits, std::vector<float>* hiddenOut, size_t hiddenOff,
+                 std::string& e);
     bool attention(int l, int m, int pos);
     bool denseFfn(int l, int m);
     bool moeRoute(int m);
@@ -821,7 +822,8 @@ bool LmModel::Impl::project(int row) {
     return true;
 }
 
-bool LmModel::Impl::forward(const int* ids, int m, int pos, std::string& e) {
+bool LmModel::Impl::forward(const int* ids, int m, int pos, bool wantLogits, std::vector<float>* hiddenOut,
+                            size_t hiddenOff, std::string& e) {
     const int D = cfg.dim;
     hostF.resize((size_t)((uint64_t)m * D));
     const uint64_t rowBytes = embed.rowBytes;
@@ -894,26 +896,32 @@ bool LmModel::Impl::forward(const int* ids, int m, int pos, std::string& e) {
                 G.eng.endStep();
                 G.eng.waitStep();
             }
+            // Transformers records hidden_states from every decoder layer but not from the final
+            // norm, so hidden_states[-2] is the state after layer nLayer-2 (before the last layer).
+            if (hiddenOut && l + 2 == cfg.nLayer)
+                G.eng.downloadNow(x, hiddenOut->data() + hiddenOff, (uint64_t)m * D * 4);
         } catch (const std::exception& ex) {
             e = std::string("layer ") + std::to_string(l) + ": " + ex.what();
             return false;
         }
     }
-    logitsHost.resize((size_t)cfg.vocab);
-    try {
-        G.eng.beginStep();
-        rmsnorm(sub(x, (uint64_t)(m - 1) * D * 4), outNormDev, xn, 1, (uint32_t)D);
-        project(0);
-        G.eng.endStep();
-        G.eng.waitStep();
-        G.eng.downloadNow(logits, logitsHost.data(), (uint64_t)cfg.vocab * 4);
-        if (cfg.logitSoftcap > 0.0f) {
-            const float c = cfg.logitSoftcap;
-            for (float& v : logitsHost) v = c * std::tanh(v / c);
+    if (wantLogits) {
+        logitsHost.resize((size_t)cfg.vocab);
+        try {
+            G.eng.beginStep();
+            rmsnorm(sub(x, (uint64_t)(m - 1) * D * 4), outNormDev, xn, 1, (uint32_t)D);
+            project(0);
+            G.eng.endStep();
+            G.eng.waitStep();
+            G.eng.downloadNow(logits, logitsHost.data(), (uint64_t)cfg.vocab * 4);
+            if (cfg.logitSoftcap > 0.0f) {
+                const float c = cfg.logitSoftcap;
+                for (float& v : logitsHost) v = c * std::tanh(v / c);
+            }
+        } catch (const std::exception& ex) {
+            e = std::string("output projection: ") + ex.what();
+            return false;
         }
-    } catch (const std::exception& ex) {
-        e = std::string("output projection: ") + ex.what();
-        return false;
     }
     return true;
 }
@@ -1031,7 +1039,7 @@ bool LmModel::eval(const std::vector<int>& ids, int& pos, std::vector<float>& lo
             err = "context window exhausted";
             return false;
         }
-        if (!m->forward(ids.data() + done, mRows, pos, err)) return false;
+        if (!m->forward(ids.data() + done, mRows, pos, true, nullptr, 0, err)) return false;
         pos += mRows;
         done += (size_t)mRows;
     }
@@ -1040,6 +1048,38 @@ bool LmModel::eval(const std::vector<int>& ids, int& pos, std::vector<float>& lo
         return false;
     }
     logits = m->logitsHost;
+    const auto t1 = std::chrono::steady_clock::now();
+    m->lastMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return true;
+}
+
+bool LmModel::evalHidden(const std::vector<int>& ids, int& pos, std::vector<float>& hidden, std::string& err) {
+    auto* m = impl_;
+    if (!m) {
+        err = "model not loaded";
+        return false;
+    }
+    if (ids.empty()) {
+        err = "empty token list";
+        return false;
+    }
+    const int D = m->cfg.dim;
+    hidden.assign((size_t)ids.size() * (size_t)D, 0.0f);
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t done = 0;
+    while (done < ids.size()) {
+        const int mRows = (int)std::min<size_t>((size_t)m->chunk, ids.size() - done);
+        if (pos + mRows > m->cfg.ctxTrain) {
+            err = "context window exhausted";
+            return false;
+        }
+        // Capture the penultimate decoder-layer state: that is what Transformers exposes as
+        // hidden_states[-2] for Qwen3 (the final norm is not part of the recorded tuple).
+        if (!m->forward(ids.data() + done, mRows, pos, false, &hidden, done * (size_t)D, err)) return false;
+        pos += mRows;
+        done += (size_t)mRows;
+    }
+    implPos_ = pos;
     const auto t1 = std::chrono::steady_clock::now();
     m->lastMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return true;

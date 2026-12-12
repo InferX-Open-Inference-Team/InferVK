@@ -59,6 +59,7 @@ endforeach()
 add_library(infervkcore STATIC
     src/Modules/Diffusion/infervk.cpp
     src/Modules/Diffusion/Mmdit.cpp
+    src/Modules/Diffusion/ZImage.cpp
     src/Modules/Diffusion/ThreeD.cpp
     src/Modules/Diffusion/Mesh.cpp
     src/Modules/Diffusion/MeshCoords.cpp

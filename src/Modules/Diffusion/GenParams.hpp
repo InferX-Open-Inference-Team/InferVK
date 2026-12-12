@@ -116,6 +116,7 @@ struct ModelPaths {
     std::string t5;       // T5-XXL encoder (safetensors, fp8 or bf16)
     std::string t5tok;    // spiece.model for the T5 sentencepiece tokenizer
     std::string clipTok;  // directory with vocab.json + merges.txt for the CLIP-L tokenizer
+    std::string qwen;     // Qwen3/Qwen3.5 GGUF text encoder for Z-Image / MOSS (GGUF holds its BPE)
 };
 
 struct Rect {

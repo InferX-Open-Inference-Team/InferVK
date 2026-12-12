@@ -78,6 +78,8 @@ static const KernelDef KERNELS[] = {
     {"colsum_mul_add", 3, 8, 0x1},
     {"bcast_scalar", 2, 8, 0x2},
     {"unary_fwd", 2, 8, 0x2},
+    {"add_const", 1, 8, 0x2},
+    {"tanh_fwd", 1, 8, 0x2},
     {"unary_bwd", 3, 8, 0x4},
     {"softmax_fwd", 2, 8, 0x2},
     {"softmax_bwd", 3, 8, 0x4},

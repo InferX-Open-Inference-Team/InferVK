@@ -8,6 +8,12 @@
 # The output keeps the same tensor names with `.q4` / `.s` suffixes for quantised 2-D
 # weights. Biases, norms and other small tensors stay F32. Source shards are read one
 # tensor at a time, so peak host RAM is bounded by the largest tensor (~150 MB).
+#
+# ComfyUI's `*_fp8_scaled` checkpoints (e.g. Flux.1 Krea dev) store a scalar
+# `<layer>.scale_weight` beside each fp8 `<layer>.weight`. Comfy multiplies the
+# stored fp8 weight by that scalar when it converts to the compute dtype. Fold it
+# into the W4 scale here and omit both scale_weight/scale_input from the output;
+# otherwise the converted model would be numerically wrong.
 import json
 import os
 import re
@@ -48,6 +54,28 @@ def read_header(path):
 
 
 ELEMSZ = {"F32": 4, "F16": 2, "BF16": 2, "F8_E4M3": 1}
+
+
+def read_scalar(path, hdr, data_start, name, default=1.0):
+    """Read a scalar checkpoint tensor (Comfy's fp8_scaled scale_weight)."""
+    t = hdr.get(name)
+    if t is None:
+        return default
+    a, b = t["data_offsets"]
+    ne = b - a
+    if ne != ELEMSZ.get(t["dtype"], 0):
+        raise RuntimeError(f"{path}:{name}: expected scalar, got {ne} bytes")
+    with open(path, "rb") as f:
+        f.seek(data_start + a)
+        raw = f.read(ne)
+    if t["dtype"] == "F32":
+        return struct.unpack("<f", raw)[0]
+    if t["dtype"] == "F16":
+        return struct.unpack("<e", raw)[0]
+    if t["dtype"] == "BF16":
+        u = struct.unpack("<H", raw)[0]
+        return struct.unpack("<f", struct.pack("<I", u << 16))[0]
+    raise RuntimeError(f"{path}:{name}: unsupported scalar dtype {t['dtype']}")
 
 
 def decode(buf, dtype, ne):
@@ -111,6 +139,9 @@ def convert_shard(path, outdir):
     for name, t in sorted(hdr.items()):
         if name == "__metadata__":
             continue
+        # Folded into the W4 scale below; the runtime never binds these.
+        if name.endswith(".scale_weight") or name.endswith(".scale_input"):
+            continue
         shape = [int(d) for d in t["shape"]]
         ne = 1
         for d in shape:
@@ -168,6 +199,11 @@ def convert_shard(path, outdir):
                 # fp8 expansion temporaries never exceed a few hundred MB of RAM.
                 n_rows, k_cols = shape
                 bec = ELEMSZ[sdtype]
+                # Comfy's fp8_scaled convention: dequant = stored_fp8 * scale_weight.
+                # `name` is the output tensor (`...weight.q4`), so recover the source name.
+                src_name = name[:-3] if name.endswith(".q4") else name
+                wscale = (read_scalar(path, hdr, data_start, src_name[:-6] + "scale_weight")
+                          if src_name.endswith("weight") else 1.0)
                 rows_per_chunk = max(1, (4 << 20) // k_cols)
                 scales = []
                 with open(path, "rb") as src:
@@ -179,6 +215,8 @@ def convert_shard(path, outdir):
                         if len(buf) != r * k_cols * bec:
                             raise RuntimeError(f"{path}:{name}: short read")
                         x = decode(buf, sdtype, r * k_cols).reshape(r, k_cols)
+                        if wscale != 1.0:
+                            x = (x * wscale).astype(np.float32)
                         qb, sb = quant_q4(x)
                         del x
                         f.write(qb)

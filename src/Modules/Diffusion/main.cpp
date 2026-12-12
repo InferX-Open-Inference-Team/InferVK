@@ -57,8 +57,11 @@ static void usageImage() {
         "  --te1/--te2 <file>      CLIP-L / CLIP-G components or one shared checkpoint\n"
         "  --vae <file>            VAE safetensors (fp16/bf16/fp32)\n"
         "  --tok/--tok2 <dir>      tokenizer folders holding vocab.json + merges.txt\n"
-        "  --taesd <file>          optional tiny decoder\n"
-        "  --weights-host          keep UNet weights in host memory (PCIe-streamed): slower steps,\n"
+"  --taesd <file>          optional tiny decoder\n"
+"  --arch zimage           Z-Image-Turbo: --unet <transformer.gguf> --qwen <Qwen3.gguf> --vae <ae>\n"
+"                          (defaults to 9 steps and CFG 1; override with --steps/--cfg)\n"
+"  --qwen <file.gguf>      Qwen3/Qwen3.5 GGUF text encoder for Z-Image / MOSS\n"
+"  --weights-host          keep UNet weights in host memory (PCIe-streamed): slower steps,\n"
         "                          but VRAM only holds activations -- use for 768x1024+ canvases\n"
         "  --lora <file[:strength]>  merge a LoRA safetensors into the Q8 UNet at load; repeatable\n"
         "  --lora-scale <f>        strength for the most recent --lora (default 1.0)\n"
@@ -167,6 +170,7 @@ static Parsed parseArgs(int argc, char** argv) {
     p.cfg = 7.5f;
     p.width = 512;
     p.pngCompress = 1;
+    bool stepsGiven = false, cfgGiven = false;
     std::vector<std::string> positional;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -206,6 +210,8 @@ static Parsed parseArgs(int argc, char** argv) {
             i++;
             if (v == "flux" || v == "flux1" || v == "dit" || v == "3")
                 p.arch = 3;
+            else if (v == "zimage" || v == "z-image" || v == "z-image-turbo" || v == "4")
+                p.arch = 4;
             else if (v == "auto" || v == "0")
                 p.arch = 0;
             else if (v == "sd15" || v == "1")
@@ -213,7 +219,7 @@ static Parsed parseArgs(int argc, char** argv) {
             else if (v == "sdxl" || v == "2")
                 p.arch = 2;
             else {
-                std::fprintf(stderr, "error: --arch expects auto|sd15|sdxl|flux\n");
+                std::fprintf(stderr, "error: --arch expects auto|sd15|sdxl|flux|zimage\n");
                 std::exit(2);
             }
         } else if (a == "--dit") {
@@ -232,6 +238,10 @@ static Parsed parseArgs(int argc, char** argv) {
         } else if (a == "--clip-tok") {
             if (!need(i, argc, a.c_str(), o)) break;
             p.models.clipTok = val();
+            i++;
+        } else if (a == "--qwen") {
+            if (!need(i, argc, a.c_str(), o)) break;
+            p.models.qwen = val();
             i++;
         } else if (a == "--ae") {
             if (!need(i, argc, a.c_str(), o)) break;
@@ -328,10 +338,12 @@ static Parsed parseArgs(int argc, char** argv) {
         } else if (a == "--steps") {
             if (!need(i, argc, a.c_str(), o)) break;
             p.steps = std::atoi(val().c_str());
+            stepsGiven = true;
             i++;
         } else if (a == "--cfg" || a == "--scale") {
             if (!need(i, argc, a.c_str(), o)) break;
             p.cfg = std::strtof(val().c_str(), nullptr);
+            cfgGiven = true;
             i++;
         } else if (a == "--rescale") {
             if (!need(i, argc, a.c_str(), o)) break;
@@ -542,6 +554,12 @@ static Parsed parseArgs(int argc, char** argv) {
     }
     if (p.prompt.empty() && !positional.empty()) p.prompt = positional.front();
     if (p.height == 0) p.height = p.width;
+    // Z-Image-Turbo is a distilled one-step-family model: CFG 1 avoids a second transformer pass
+    // and 9 steps is the schedule its sigmas were tuned for. Explicit flags still win.
+    if (p.arch == 4) {
+        if (!stepsGiven) p.steps = 9;
+        if (!cfgGiven) p.cfg = 1.0f;
+    }
     // A fixed default seed made every default-parameter run reproduce the same noise field, and
     // some noise fields sit on a model out-of-distribution spot (over-exposed, magenta skin at
     // 768-class canvases). Draw a fresh seed unless the caller pinned one.

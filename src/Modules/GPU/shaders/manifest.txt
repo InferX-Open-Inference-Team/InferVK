@@ -15,6 +15,8 @@ colsum_mul_add.spv colsum_mul_add.comp
 colsum_add.spv colsum_add.comp
 bcast_scalar.spv bcast_scalar.comp
 unary_fwd.spv unary_fwd.comp
+add_const.spv add_const.comp
+tanh_fwd.spv tanh_fwd.comp
 unary_bwd.spv unary_bwd.comp
 softmax_fwd.spv softmax_fwd.comp
 softmax_bwd.spv softmax_bwd.comp

@@ -26,6 +26,10 @@ public:
     ~LmModel();
     bool load(const std::string& ggufPath, const std::string& spvDir, const Options& o, std::string& err);
     bool eval(const std::vector<int>& ids, int& pos, std::vector<float>& logits, std::string& err);
+    // Encoder-style use: return the penultimate decoder layer's hidden state for every token.
+    // Transformers records layer outputs (not the final norm), so hidden_states[-2] is the state
+    // before the last decoder layer. Used by diffusion text conditioning (Z-Image, MOSS).
+    bool evalHidden(const std::vector<int>& ids, int& pos, std::vector<float>& hidden, std::string& err);
     void reset() { implPos_ = 0; }
     const LmConfig& config() const;
     const LmTokenizer& tokenizer() const;

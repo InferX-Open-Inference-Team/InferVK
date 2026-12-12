@@ -20,6 +20,7 @@
 #include "Eval.hpp"
 #include "ClipTokenizer.hpp"
 #include "Mmdit.hpp"
+#include "ZImage.hpp"
 #include "Watermark.hpp"
 
 using ofc::sdxl::EvalModel;
@@ -4520,6 +4521,13 @@ RunResult run(EvalModel& m, const GenParams& in, const ProgressFn& onProgress) {
     auto tStart = std::chrono::steady_clock::now();
     try {
         if (p.spvDir.empty()) p.spvDir = "shaders";
+        // Z-Image owns a completely separate pipeline; skip the SDXL/Flux resolver entirely.
+        if (p.arch == 4) {
+            RunResult r;
+            if (!ofc::zimage::run(p, onProgress, r)) return r;
+            G.eng.profileDump();
+            return r;
+        }
         // loadModel() resolves the model set on its own copy, so do it here as well: the text
         // encoder and VAE paths below are read from this p, not from the copy inside loadModel().
         {
