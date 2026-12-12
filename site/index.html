@@ -45,7 +45,7 @@
         <svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.6v2.6M12 18.8v2.6M2.6 12h2.6M18.8 12h2.6M5.4 5.4l1.8 1.8M16.8 16.8l1.8 1.8M18.6 5.4l-1.8 1.8M7.2 16.8l-1.8 1.8"/></svg>
         <svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.4A8.4 8.4 0 0 1 9.6 4a8.4 8.4 0 1 0 10.4 10.4Z"/></svg>
       </button>
-      <a class="btn btn-primary btn-sm nav-cta" href="https://github.com/SegmentationFish/InferVk/releases">Download</a>
+      <a class="btn btn-primary btn-sm nav-cta" href="https://github.com/InferX-Open-Inference-Team/InferVK/releases">Download</a>
       <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="Open menu">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
       </button>
@@ -60,7 +60,7 @@
       <a href="#scope">Scope</a>
       <a href="#build">Build</a>
     </nav>
-    <a class="btn btn-primary btn-block" href="https://github.com/SegmentationFish/InferVk/releases">Download v0.4.6</a>
+    <a class="btn btn-primary btn-block" href="https://github.com/InferX-Open-Inference-Team/InferVK/releases">Download v0.5.2</a>
   </div>
 </header>
 
@@ -68,11 +68,10 @@
   <section class="hero" id="top" aria-labelledby="hero-title">
     <div class="hero-inner">
       <div class="hero-copy">
-        <img class="hero-mark" src="assets/ivks-square.svg" alt="InferVK" width="80" height="80">
         <h1 id="hero-title">Diffusion, audio and language models on one Vulkan engine.</h1>
         <p class="hero-lede">An inference engine written directly against Vulkan compute — no framework, no CUDA, 93 GLSL kernels on one GPU. A model folder is the only configuration.</p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="https://github.com/SegmentationFish/InferVk/releases">Download v0.4.6</a>
+          <a class="btn btn-primary" href="https://github.com/InferX-Open-Inference-Team/InferVK/releases">Download v0.5.2</a>
           <a class="btn btn-secondary" href="#build">Build from source</a>
         </div>
         <p class="hero-note">Windows · Linux · C++20 · Vulkan SDK · AGPLv3 · no weights included</p>
@@ -81,68 +80,7 @@
   </section>
 
   <section class="section studio" aria-label="The InferVK studio">
-    <div class="wrap hero-visual">
-      <figure class="app" aria-label="InferVK studio — a completed run, with the parameters the PNG carries inside it">
-        <div class="app-bar">
-          <span class="app-id">
-            <svg class="app-mark" viewBox="0 0 377 377" aria-hidden="true"><rect width="376.4" height="376.4" fill="#07121d"/><g fill="#ac162c"><path d="m324.6 129.2-48.9 56.4 50.5 62.2h-26.2l-50.1-61.4 49.3-57.2z"/><path d="m86.9 128.8h23l51.2 109.9-3 8.7h-16.9z"/><path d="m221.4 247.4v-118.6h20.8v118.6z"/><path d="m164.3 232.5-11.3-24.2 35.2-79.5h22.7z"/></g><path fill="#fdfdfd" d="m105.2 247.2-55-118.6h20.7l55 118.6z"/></svg>
-            InferVK studio
-          </span>
-          <span class="app-url">127.0.0.1:7500</span>
-          <span class="app-state"><span class="dot" aria-hidden="true"></span>complete</span>
-        </div>
-
-        <div class="app-body">
-          <div class="app-rail">
-            <dl class="rail-list">
-              <div><dt>Model</dt><dd>WAI SDXL Q8_0</dd></div>
-              <div><dt>Sampler</dt><dd>dpmpp_2m</dd></div>
-              <div><dt>Spacing</dt><dd>leading</dd></div>
-              <div><dt>Steps</dt><dd>22</dd></div>
-              <div><dt>CFG</dt><dd>6.00</dd></div>
-              <div><dt>Size</dt><dd>640 × 640</dd></div>
-              <div><dt>Seed</dt><dd>20261208</dd></div>
-            </dl>
-            <div class="rail-run">
-              <span>22 / 22 steps</span>
-              <span>119 s</span>
-            </div>
-            <div class="rail-track" aria-hidden="true"><span></span></div>
-          </div>
-
-          <div class="app-canvas">
-            <img src="assets/sample-lighthouse.png" width="640" height="640" alt="A render on the studio canvas: a lighthouse at dusk in thick oil paint, warm clouds over a cold sea.">
-            <span class="canvas-tag">640 × 640</span>
-          </div>
-
-          <div class="app-inspect">
-            <p class="inspect-head">tEXt · inside the png</p>
-            <dl class="inspect-list">
-              <div><dt>model</dt><dd>WAI-illustrious-SDXL-v170-Q8_0</dd></div>
-              <div><dt>device</dt><dd>AMD Radeon RX 580 2048SP</dd></div>
-              <div><dt>size</dt><dd>640x640</dd></div>
-              <div><dt>steps</dt><dd>22 · cfg 6.00 · seed 20261208</dd></div>
-              <div><dt>sampler</dt><dd>dpmpp_2m · leading</dd></div>
-              <div><dt>prompt</dt><dd>a lighthouse at dusk, oil painting, thick impasto brushwork, dramatic clouds, cold sea…</dd></div>
-            </dl>
-            <p class="inspect-foot">read back with <code>infervk --meta</code></p>
-          </div>
-        </div>
-
-        <figcaption class="app-foot">
-          <span class="app-meta">png · 22 steps · 4.6 s/step · output/lighthouse.png</span>
-          <button class="chip" id="copy-btn" type="button">
-            <svg class="i i-copy" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"/><path d="M10.5 3.5H3.5a1 1 0 0 0-1 1v7"/></svg>
-            <svg class="i i-check" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8.5 3.2 3.2L13 5"/></svg>
-            <span id="copy-label">Copy the rerun command</span>
-          </button>
-        </figcaption>
-
-        <pre class="sr-only" id="copy-source">infervk image -m E:/sdvkmodel/models/wai-illustrious-sdxl --size 640 --steps 22 --cfg 6.0 --sampler dpmpp_2m --seed 20261208 --weights-host "a lighthouse at dusk, oil painting, thick impasto brushwork, dramatic clouds, cold sea, distant ship on the horizon, painterly, muted palette, wide sky, sharp focus, fine detail"</pre>
-      </figure>
-    </div>
   </section>
-
   <section class="band" aria-labelledby="numbers-title">
     <div class="wrap">
       <h2 class="band-title" id="numbers-title">Measured on one machine, published without rounding up.</h2>
@@ -424,8 +362,8 @@ tokenizer_2/{vocab.json, merges.txt}</code></pre>
 
         <div class="build-side">
           <div class="build-actions">
-            <a class="btn btn-primary" href="https://github.com/SegmentationFish/InferVk/releases">Download v0.4.6</a>
-            <a class="btn btn-secondary" href="https://github.com/SegmentationFish/InferVk/blob/main/CHANGELOG.md">Read the changelog</a>
+            <a class="btn btn-primary" href="https://github.com/InferX-Open-Inference-Team/InferVK/releases">Download v0.5.2</a>
+            <a class="btn btn-secondary" href="https://github.com/InferX-Open-Inference-Team/InferVK/blob/main/CHANGELOG.md">Read the changelog</a>
           </div>
           <div class="license">
             <h3>AGPLv3, and it means it</h3>
@@ -449,20 +387,20 @@ tokenizer_2/{vocab.json, merges.txt}</code></pre>
     <nav class="footer-links" aria-label="Project links">
       <div>
         <h2 class="footer-head">Project</h2>
-        <a href="https://github.com/SegmentationFish/InferVk">GitHub</a>
-        <a href="https://github.com/SegmentationFish/InferVk/releases">Releases</a>
-        <a href="https://github.com/SegmentationFish/InferVk/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/InferX-Open-Inference-Team/InferVK">GitHub</a>
+        <a href="https://github.com/InferX-Open-Inference-Team/InferVK/releases">Releases</a>
+        <a href="https://github.com/InferX-Open-Inference-Team/InferVK/blob/main/CHANGELOG.md">Changelog</a>
       </div>
       <div>
         <h2 class="footer-head">Documentation</h2>
-        <a href="https://github.com/SegmentationFish/InferVk/blob/main/README.md">README</a>
-        <a href="https://github.com/SegmentationFish/InferVk/blob/main/HANDOVER.md">Architecture notes</a>
-        <a href="https://github.com/SegmentationFish/InferVk/blob/main/LICENSE">License</a>
+        <a href="https://github.com/InferX-Open-Inference-Team/InferVK/blob/main/README.md">README</a>
+        <a href="https://github.com/InferX-Open-Inference-Team/InferVK/blob/main/HANDOVER.md">Architecture notes</a>
+        <a href="https://github.com/InferX-Open-Inference-Team/InferVK/blob/main/LICENSE">License</a>
       </div>
     </nav>
   </div>
   <div class="wrap footer-fine">
-    <p>InferVK 0.4.6 · AGPLv3 · volk by Arseny Kapoulkine (MIT) · Inter Tight and JetBrains Mono (OFL)</p>
+    <p>InferVK 0.5.2 · AGPLv3 · volk by Arseny Kapoulkine (MIT) · Inter Tight and JetBrains Mono (OFL)</p>
     <p>No model weights are included or redistributed.</p>
   </div>
 </footer>
