@@ -55,7 +55,9 @@ build-roc/
 portfolio/
 
 # cloud repository ships source + docs only; local diagnostics stay untracked
-tools/
+!tools/
+tools/*
+!tools/flux_q4_convert.py
 tests/
 .workbuddy-ai/
 
