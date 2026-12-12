@@ -64,3 +64,4 @@ site/.serve.cjs
 site/.shoot*.cjs
 site/.diag.cjs
 site/shots/
+!site/assets/*.png

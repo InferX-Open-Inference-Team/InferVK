@@ -4,29 +4,469 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>InferVK — diffusion, audio and language models on one Vulkan engine</title>
-<meta name="description" content="An inference engine written directly against Vulkan compute. No framework, no CUDA — one GPU, one model folder.">
+<meta name="description" content="InferVK is an inference engine written directly against Vulkan compute: 93 GLSL kernels, no deep-learning runtime, no CUDA. It runs SDXL, GGUF language models and an audio chain on one GPU, with a model folder as the only configuration.">
 <meta name="theme-color" content="#ffffff">
-<link rel="icon" href="assets/ivks-square.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/inter-tight-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<button class="theme" id="theme-btn" type="button" aria-pressed="false" aria-label="Switch theme">
-  <svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.6v2.6M12 18.8v2.6M2.6 12h2.6M18.8 12h2.6M5.4 5.4l1.8 1.8M16.8 16.8l1.8 1.8M18.6 5.4l-1.8 1.8M7.2 16.8l1.8 1.8"/></svg>
-  <svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.4A8.4 8.4 0 0 1 9.6 4a8.4 8.4 0 1 0 10.4 10.4Z"/></svg>
-</button>
+<a class="skip" href="#main">Skip to content</a>
 
-<main class="stage">
-  <img class="mark" src="assets/ivks-square.svg" alt="InferVK" width="88" height="88">
+<header class="nav" id="nav">
+  <div class="nav-inner">
+    <a class="brand" href="#top" aria-label="InferVK — home">
+      <svg class="brand-mark" viewBox="0 0 707 119" aria-hidden="true" focusable="false">
+        <g class="brand-ink">
+          <path d="m0 118.5v-117.7h18.4v117.7z"/>
+          <path d="m58.3 30.5-.4 88h-17.6v-117.7h19.2l50.3 64.2 9.5 12.2 3.5 4.6v.8h.8v-81.8h17.6v117.7h-13.7l-16.7-21.4-10.1-12.7-5.5-7.1-5.4-6.6-11.6-14.8-11.3-14.3-4.7-5.8z"/>
+          <path d="m158.8 118.5v-117.7h82.2v16.8h-64.6v32.5h57.2v16h-57.2v52.4z"/>
+          <path d="m253.5 118.5v-117.7h82.2v16.8h-64.6v32.5h58.7v16h-58.7v36.4h64.6v16z"/>
+          <path d="m404.9 70c2.7 4.2 35.6 48.5 35.6 48.5h-22.3s-23.2-31-34.8-46.5q-9-.2-18-.4v46.9h-17.2v-63.7c11.8-.1 42.8-.2 46.6-.2 3.4 0 7.3.2 10.6-.8 1.3-.4 2.4-1 3.6-1.7 3.9-2.3 6.5-5.3 8.2-9.5.9-2.4 1.2-4.8 1.2-7.3-.2-7.8-4.5-13.9-11.9-16.5-5.1-1.8-10.8-1.4-16.1-1.4-3.9 0-32-.2-42.2-.2v-16.4c10.9-.1 21.7-.1 32.6-.1 16.3-.1 34.5-1.7 46.7 11.3 4 4.3 6.7 9.4 8.1 15 2.4 9.8 1.3 19.7-4.2 28.3-1.7 2.7-3.9 5.4-6.4 7.4-4.3 3.4-10.1 6.1-15.5 7-1.5.3-3 .3-4.6.3z"/>
+        </g>
+        <g class="brand-accent">
+          <path d="m466.7 0h23.1l51.2 109.9-3 8.6h-16.9z"/>
+          <path d="m544.2 103.7-11.3-24.2 35.2-79.5h22.7z"/>
+          <path d="m601.3 118.5v-118.5h20.8v118.5z"/>
+          <path d="m704.5.4-48.9 56.3 50.5 62.2h-26.3l-50-61.4 49.3-57.1z"/>
+        </g>
+      </svg>
+    </a>
 
-  <h1 class="tagline">Diffusion, audio and language models<br>on one Vulkan engine.</h1>
+    <nav class="nav-links" aria-label="Sections">
+      <a href="#engine">Engine</a>
+      <a href="#interfaces">Interfaces</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="#scope">Scope</a>
+    </nav>
 
-  <div class="actions">
-    <a class="btn btn-primary" href="https://github.com/SegmentationFish/InferVk/releases">Download</a>
-    <a class="btn btn-secondary" href="https://github.com/SegmentationFish/InferVk#build">Build</a>
+    <div class="nav-actions">
+      <button class="icon-btn" id="theme-btn" type="button" aria-pressed="false" aria-label="Switch to dark theme">
+        <svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.6v2.6M12 18.8v2.6M2.6 12h2.6M18.8 12h2.6M5.4 5.4l1.8 1.8M16.8 16.8l1.8 1.8M18.6 5.4l-1.8 1.8M7.2 16.8l-1.8 1.8"/></svg>
+        <svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.4A8.4 8.4 0 0 1 9.6 4a8.4 8.4 0 1 0 10.4 10.4Z"/></svg>
+      </button>
+      <a class="btn btn-primary btn-sm nav-cta" href="https://github.com/SegmentationFish/InferVk/releases">Download</a>
+      <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="Open menu">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+    </div>
   </div>
+
+  <div class="mobile-nav" id="mobile-nav" hidden>
+    <nav aria-label="Sections, mobile">
+      <a href="#engine">Engine</a>
+      <a href="#interfaces">Interfaces</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="#scope">Scope</a>
+      <a href="#build">Build</a>
+    </nav>
+    <a class="btn btn-primary btn-block" href="https://github.com/SegmentationFish/InferVk/releases">Download v0.4.6</a>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero" id="top" aria-labelledby="hero-title">
+    <div class="hero-inner">
+      <div class="hero-copy">
+        <img class="hero-mark" src="assets/ivks-square.svg" alt="InferVK" width="80" height="80">
+        <h1 id="hero-title">Diffusion, audio and language models on one Vulkan engine.</h1>
+        <p class="hero-lede">An inference engine written directly against Vulkan compute — no framework, no CUDA, 93 GLSL kernels on one GPU. A model folder is the only configuration.</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="https://github.com/SegmentationFish/InferVk/releases">Download v0.4.6</a>
+          <a class="btn btn-secondary" href="#build">Build from source</a>
+        </div>
+        <p class="hero-note">Windows · Linux · C++20 · Vulkan SDK · AGPLv3 · no weights included</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section studio" aria-label="The InferVK studio">
+    <div class="wrap hero-visual">
+      <figure class="app" aria-label="InferVK studio — a completed run, with the parameters the PNG carries inside it">
+        <div class="app-bar">
+          <span class="app-id">
+            <svg class="app-mark" viewBox="0 0 377 377" aria-hidden="true"><rect width="376.4" height="376.4" fill="#07121d"/><g fill="#ac162c"><path d="m324.6 129.2-48.9 56.4 50.5 62.2h-26.2l-50.1-61.4 49.3-57.2z"/><path d="m86.9 128.8h23l51.2 109.9-3 8.7h-16.9z"/><path d="m221.4 247.4v-118.6h20.8v118.6z"/><path d="m164.3 232.5-11.3-24.2 35.2-79.5h22.7z"/></g><path fill="#fdfdfd" d="m105.2 247.2-55-118.6h20.7l55 118.6z"/></svg>
+            InferVK studio
+          </span>
+          <span class="app-url">127.0.0.1:7500</span>
+          <span class="app-state"><span class="dot" aria-hidden="true"></span>complete</span>
+        </div>
+
+        <div class="app-body">
+          <div class="app-rail">
+            <dl class="rail-list">
+              <div><dt>Model</dt><dd>WAI SDXL Q8_0</dd></div>
+              <div><dt>Sampler</dt><dd>dpmpp_2m</dd></div>
+              <div><dt>Spacing</dt><dd>leading</dd></div>
+              <div><dt>Steps</dt><dd>22</dd></div>
+              <div><dt>CFG</dt><dd>6.00</dd></div>
+              <div><dt>Size</dt><dd>640 × 640</dd></div>
+              <div><dt>Seed</dt><dd>20261208</dd></div>
+            </dl>
+            <div class="rail-run">
+              <span>22 / 22 steps</span>
+              <span>119 s</span>
+            </div>
+            <div class="rail-track" aria-hidden="true"><span></span></div>
+          </div>
+
+          <div class="app-canvas">
+            <img src="assets/sample-lighthouse.png" width="640" height="640" alt="A render on the studio canvas: a lighthouse at dusk in thick oil paint, warm clouds over a cold sea.">
+            <span class="canvas-tag">640 × 640</span>
+          </div>
+
+          <div class="app-inspect">
+            <p class="inspect-head">tEXt · inside the png</p>
+            <dl class="inspect-list">
+              <div><dt>model</dt><dd>WAI-illustrious-SDXL-v170-Q8_0</dd></div>
+              <div><dt>device</dt><dd>AMD Radeon RX 580 2048SP</dd></div>
+              <div><dt>size</dt><dd>640x640</dd></div>
+              <div><dt>steps</dt><dd>22 · cfg 6.00 · seed 20261208</dd></div>
+              <div><dt>sampler</dt><dd>dpmpp_2m · leading</dd></div>
+              <div><dt>prompt</dt><dd>a lighthouse at dusk, oil painting, thick impasto brushwork, dramatic clouds, cold sea…</dd></div>
+            </dl>
+            <p class="inspect-foot">read back with <code>infervk --meta</code></p>
+          </div>
+        </div>
+
+        <figcaption class="app-foot">
+          <span class="app-meta">png · 22 steps · 4.6 s/step · output/lighthouse.png</span>
+          <button class="chip" id="copy-btn" type="button">
+            <svg class="i i-copy" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"/><path d="M10.5 3.5H3.5a1 1 0 0 0-1 1v7"/></svg>
+            <svg class="i i-check" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8.5 3.2 3.2L13 5"/></svg>
+            <span id="copy-label">Copy the rerun command</span>
+          </button>
+        </figcaption>
+
+        <pre class="sr-only" id="copy-source">infervk image -m E:/sdvkmodel/models/wai-illustrious-sdxl --size 640 --steps 22 --cfg 6.0 --sampler dpmpp_2m --seed 20261208 --weights-host "a lighthouse at dusk, oil painting, thick impasto brushwork, dramatic clouds, cold sea, distant ship on the horizon, painterly, muted palette, wide sky, sharp focus, fine detail"</pre>
+      </figure>
+    </div>
+  </section>
+
+  <section class="band" aria-labelledby="numbers-title">
+    <div class="wrap">
+      <h2 class="band-title" id="numbers-title">Measured on one machine, published without rounding up.</h2>
+      <dl class="stats">
+        <div>
+          <dt>SDXL step</dt>
+          <dd class="stat-value">4.2<span>s</span></dd>
+          <p class="stat-note">768×768, 20 steps, CFG 3.0 — 112 s end to end</p>
+        </div>
+        <div>
+          <dt>q8 GEMM</dt>
+          <dd class="stat-value">3.1<span>TFLOP/s</span></dd>
+          <p class="stat-note">9216×1280×1280 in 9.65 ms</p>
+        </div>
+        <div>
+          <dt>Peak VRAM</dt>
+          <dd class="stat-value">5.0<span>GiB</span></dd>
+          <p class="stat-note">UNet phase at 768, on a 6.0–6.1 GiB ceiling</p>
+        </div>
+        <div>
+          <dt>Compute kernels</dt>
+          <dd class="stat-value">93<span>GLSL</span></dd>
+          <p class="stat-note">98 pipelines built from one manifest</p>
+        </div>
+      </dl>
+      <p class="band-source">AMD Radeon RX 580 2048SP · 8 GB · Windows · single runs, no averaging</p>
+    </div>
+  </section>
+
+  <section class="section" id="engine" aria-labelledby="engine-title">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2 id="engine-title">Everything a framework would have hidden.</h2>
+        <p class="sec-lede">No cuBLAS, no PyTorch, no ONNX runtime. Each capability below is a shader in <code>src/Modules/GPU/shaders</code>, and when something is slow there is exactly one place to look.</p>
+      </div>
+
+      <ul class="features">
+        <li class="feature">
+          <svg class="f-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2 3.6 7.6 12 12l8.4-4.4z"/><path d="m3.6 12 8.4 4.4 8.4-4.4"/><path d="m3.6 16.4 8.4 4.4 8.4-4.4"/></svg>
+          <h3>Attention in a single dispatch</h3>
+          <p>Reshape, QKᵀ, causal mask, online softmax, PV and writeback are fused, so intermediates never leave the chip. A 64×64 register-tiled kernel carries long self-attention without a second pass over memory.</p>
+          <p class="f-tag">fused_attn_tiled</p>
+        </li>
+        <li class="feature">
+          <svg class="f-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7"/><rect x="13.5" y="3.5" width="7" height="7"/><rect x="3.5" y="13.5" width="7" height="7"/><rect x="13.5" y="13.5" width="7" height="7"/></svg>
+          <h3>A q8 GEMM that fills the card</h3>
+          <p>Packed-word and float4 staging with adaptive 64- and 128-row tiles: 9216×1280×1280 in 9.65 ms. The engine was tuned against a 2017 RX 580, not a datacentre part.</p>
+          <p class="f-tag">gemm_nt_q8_v</p>
+        </li>
+        <li class="feature">
+          <svg class="f-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 8.2 12 3.5 3.5 8.2v7.6L12 20.5l8.5-4.7z"/><path d="M3.5 8.2 12 12.9l8.5-4.7M12 12.9v7.6"/></svg>
+          <h3>K-quants read in place</h3>
+          <p>Q4_K, Q5_K and Q6_K dequantise inside the kernel, so nothing is re-encoded at load. A full-checkpoint GGUF hands its UNet straight to the engine; the arena is sized from that subset, not the whole file.</p>
+          <p class="f-tag">gemm_nt_q4k</p>
+        </li>
+        <li class="feature">
+          <svg class="f-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6.5" r="2.5"/><circle cx="18" cy="6.5" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.5 6.5h7M7.2 8.7l3.4 7.1M16.8 8.7l-3.4 7.1"/></svg>
+          <h3>Experts chosen on the device</h3>
+          <p>The router softmaxes logits, takes the top-k and renormalises on the GPU. Only the chosen experts' row ranges are staged, so a 4-bit 30B-A3B model touches about 2 GB per token instead of 18 GB.</p>
+          <p class="f-tag">moe_route</p>
+        </li>
+        <li class="feature">
+          <svg class="f-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v11M7.5 10.5 12 15l4.5-4.5"/><path d="M4 17v3.5h16V17"/></svg>
+          <h3>Weights that fit the card</h3>
+          <p>Every matrix is either resident in its quantised bytes or streamed per layer through an in-step upload ring. An 8 GB card runs models larger than its VRAM, and a 6.9 GB fp16 checkpoint becomes a Q8 UNet on load.</p>
+          <p class="f-tag">copy_nd · ring</p>
+        </li>
+        <li class="feature">
+          <svg class="f-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 3.5h7L18 8v12.5H6.5z"/><path d="M13 3.5V8h5"/><path d="M9.5 13.5h5M9.5 16.5h3"/></svg>
+          <h3>A PNG writer with no dependencies</h3>
+          <p>Deflate, CRC32 and the tEXt block are written by hand — no libpng, no zlib. The run parameters travel inside the file, so a generated image can reproduce itself with one command.</p>
+          <p class="f-tag">png_encode · tEXt</p>
+        </li>
+      </ul>
+
+      <figure class="dispatch" role="img" aria-label="Diagram: reshape, QK transpose, mask, softmax, PV and writeback run in sequence inside a single dispatch.">
+        <div class="dispatch-track">
+          <span class="dispatch-cell">reshape</span>
+          <span class="dispatch-cell">QKᵀ</span>
+          <span class="dispatch-cell">mask</span>
+          <span class="dispatch-cell">softmax</span>
+          <span class="dispatch-cell">PV</span>
+          <span class="dispatch-cell">write</span>
+        </div>
+        <figcaption class="dispatch-note"><strong>1 dispatch.</strong> Intermediates stay on-chip: no scratch buffer and no barrier between stages.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="section band" id="interfaces" aria-labelledby="interfaces-title">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2 id="interfaces-title">Five front ends, one core.</h2>
+        <p class="sec-lede">The CLI, the HTTP server and the browser studio all link the same <code>infervkcore</code> static library. Nothing here is a wrapper around something else, and every command on this page is copy-pasteable.</p>
+      </div>
+
+      <div class="card tabs-card">
+        <div class="tablist" role="tablist" aria-label="Front ends">
+          <button class="tab" role="tab" id="tab-image" aria-controls="panel-image" aria-selected="true" tabindex="0">infervk</button>
+          <button class="tab" role="tab" id="tab-lm" aria-controls="panel-lm" aria-selected="false" tabindex="-1">infervk-lm</button>
+          <button class="tab" role="tab" id="tab-server" aria-controls="panel-server" aria-selected="false" tabindex="-1">infervk-server</button>
+          <button class="tab" role="tab" id="tab-audio" aria-controls="panel-audio" aria-selected="false" tabindex="-1">audio api</button>
+          <button class="tab" role="tab" id="tab-3d" aria-controls="panel-3d" aria-selected="false" tabindex="-1">infervk 3d</button>
+        </div>
+
+        <div class="panels">
+          <div class="panel" role="tabpanel" id="panel-image" aria-labelledby="tab-image" tabindex="0">
+            <p class="panel-note">Prompt in, PNG out, no intermediate tooling. Nine samplers, v-pred or eps, CFG rescale and dynamic thresholding.</p>
+<pre class="code"><code><span class="c-p">$</span> <span class="c-f">infervk image</span> -m <span class="c-s">E:/sdvkmodel/models/wai-illustrious-sdxl</span> \
+    --size <span class="c-n">640</span> --steps <span class="c-n">22</span> --cfg <span class="c-n">6.0</span> --sampler <span class="c-s">dpmpp_2m</span> --seed <span class="c-n">20261208</span> \
+    --weights-host <span class="c-s">"a lighthouse at dusk, oil painting, thick impasto brushwork…"</span>
+<span class="c-c"># 640×640 · 22 steps · 4.6 s/step · output/lighthouse.png — the run shown below</span>
+<span class="c-c"># --weights-host streams the UNet over PCIe: slower per step, fits an 8 GB card</span></code></pre>
+          </div>
+
+          <div class="panel" role="tabpanel" id="panel-lm" aria-labelledby="tab-lm" tabindex="0" hidden>
+            <p class="panel-note">GGUF models stay in their own quantisation and are dequantised inside the GEMM kernels. Dense or mixture-of-experts.</p>
+<pre class="code"><code><span class="c-p">$</span> <span class="c-f">infervk-lm</span> -m <span class="c-s">Qwen3-8B-Q4_K_M.gguf</span> \
+    -p <span class="c-s">"Explain Vulkan push descriptors"</span> -n <span class="c-n">128</span> --temp <span class="c-n">0.7</span>
+<span class="c-c"># GQA · q/k RMSNorm · RoPE · SwiGLU · KV cache · chunked prefill</span>
+<span class="c-c"># --info and --check resolve every tensor without creating a device</span></code></pre>
+          </div>
+
+          <div class="panel" role="tabpanel" id="panel-server" aria-labelledby="tab-server" tabindex="0" hidden>
+            <p class="panel-note">Loopback by default, one job at a time — a single GPU can only run one anyway. <code>--lan</code> serves the same studio to a phone.</p>
+<pre class="code"><code><span class="c-p">$</span> <span class="c-f">infervk-server</span> -m model --port <span class="c-n">7500</span>
+
+<span class="c-p">$</span> <span class="c-f">curl</span> -s -X POST http://127.0.0.1:7500/api/generate \
+    -H <span class="c-s">'Content-Type: application/json'</span> \
+    -d <span class="c-s">'{"model":"model","prompt":"a lighthouse at dusk","steps":20,"cfg":3,"vpred":true}'</span>
+{<span class="c-k">"ok"</span>:true,<span class="c-k">"outPath"</span>:<span class="c-s">"output/infervk_xxx.png"</span>,<span class="c-k">"seed"</span>:<span class="c-n">1234</span>}</code></pre>
+          </div>
+
+          <div class="panel" role="tabpanel" id="panel-audio" aria-labelledby="tab-audio" tabindex="0" hidden>
+            <p class="panel-note">A node chain over WAV: operations apply left to right. This is audio processing — the engine has no mel-VAE, so nothing is generated from a prompt.</p>
+<pre class="code"><code><span class="c-p">$</span> <span class="c-f">curl</span> -s -X POST http://127.0.0.1:7500/api/audio/process -d <span class="c-s">'{
+    "input":"input/voice.wav","bits":24,"spectrogram":true,
+    "ops":"trim:thresholdDb=-45;normalize-peak:targetDb=-1;resample:rate=48000"}'</span>
+<span class="c-c"># trim · peak/RMS normalise · fades · Kaiser-windowed-sinc resample</span>
+<span class="c-c"># FFT convolution reverb · STFT spectrogram → PNG</span></code></pre>
+          </div>
+
+          <div class="panel" role="tabpanel" id="panel-3d" aria-labelledby="tab-3d" tabindex="0" hidden>
+            <p class="panel-note">The output stage: a dense SDF grid or sparse tokens become a triangle mesh on the host, with no Python at runtime.</p>
+<pre class="code"><code><span class="c-p">$</span> <span class="c-f">infervk 3d</span> --synth torus --res <span class="c-n">48</span> --out torus.glb --ply torus.ply
+<span class="c-p">$</span> <span class="c-f">infervk 3d</span> --coarse-mesh 6.obj --res <span class="c-n">512</span> --coords-out coords.txt
+<span class="c-c"># .glb / .ply · marching cubes · sparse patches flooded from the border</span></code></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="benchmarks" aria-labelledby="bench-title">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2 id="bench-title">The numbers, and how to reproduce them.</h2>
+        <p class="sec-lede">One card from 2017, single runs, no averaging. Every figure below is in the README and printable from any run with <code>OFC_KERNEL_PROFILE=1</code>.</p>
+      </div>
+
+      <div class="card table-card">
+        <table class="bench">
+          <caption class="sr-only">Measured performance on an AMD Radeon RX 580 2048SP with 8 GB of memory</caption>
+          <thead>
+            <tr><th scope="col">Workload</th><th scope="col">Per step</th><th scope="col">Result</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">SDXL 768×768 · 20 steps · CFG 3.0</th><td>4.2 s</td><td>112 s total</td></tr>
+            <tr><th scope="row">SDXL 512×512 · 2 steps</th><td>1.95 s</td><td>3.9 s total</td></tr>
+            <tr><th scope="row">IP-Adapter at 512×640</th><td>+0.03 s</td><td>image prompt, per step</td></tr>
+            <tr><th scope="row">q8 GEMM 9216×1280×1280</th><td>9.65 ms</td><td>3.1 TFLOP/s</td></tr>
+            <tr><th scope="row">VRAM, UNet phase at 768</th><td>5.0 GiB</td><td>ceiling 6.0–6.1 GiB</td></tr>
+            <tr><th scope="row">4-bit 30B-A3B MoE, per token</th><td>~2 GB</td><td>18 GB if resident</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="bench-note">Windows 10, AMD driver 22.x, Vulkan 1.3. The engine was tuned on this card, so an RX 580 is the reference point rather than the limit — a modern GPU moves the GEMM and attention rows, not the memory rows.</p>
+    </div>
+  </section>
+
+  <section class="section band" id="weights" aria-labelledby="weights-title">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2 id="weights-title">A folder is the whole configuration.</h2>
+        <p class="sec-lede">No registry, no config file, no conversion step. The loader reads headers, classifies what it finds, and prints the decision before it loads a byte.</p>
+      </div>
+
+      <div class="weights-grid">
+        <div class="card code-card">
+          <p class="code-label">model/</p>
+<pre class="code code-ink"><code>noobaiXLNAIXL_vPred10Version-Q8_0.gguf   UNet · Q8_0
+text_encoder/model.safetensors           CLIP-L
+text_encoder_2/model.safetensors         OpenCLIP bigG
+vae.safetensors                          VAE · fp16
+tokenizer/{vocab.json, merges.txt}
+tokenizer_2/{vocab.json, merges.txt}</code></pre>
+        </div>
+        <div class="card code-card">
+          <p class="code-label">infervk --models -m model</p>
+<pre class="code code-ink"><code>  unet:    model/noobaiXLNAIXL_vPred10Version-Q8_0.gguf
+  clip-l:  model/text_encoder/model.safetensors
+  clip-g:  model/text_encoder_2/model.safetensors
+  vae:     model/vae.safetensors</code></pre>
+        </div>
+      </div>
+
+      <dl class="facts">
+        <div>
+          <dt>Any combination</dt>
+          <dd>A diffusers tree, a single-file checkpoint, a full-checkpoint GGUF or a flat export — all four are recognised from the same folder.</dd>
+        </div>
+        <div>
+          <dt>Override one part</dt>
+          <dd><code>--unet</code>, <code>--te1</code>, <code>--te2</code>, <code>--vae</code>, <code>--tok</code>, <code>--tok2</code>. Nothing is guessed twice.</dd>
+        </div>
+        <div>
+          <dt>Your own VAE</dt>
+          <dd>Any SDXL VAE in fp16, bf16 or fp32 drops in independently of the UNet. The encoder half is loaded for img2img and inpaint.</dd>
+        </div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="section" id="scope" aria-labelledby="scope-title">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2 id="scope-title">What runs, and what doesn't.</h2>
+        <p class="sec-lede">A compatibility list, not a roadmap. Anything under the second heading needs kernels that do not exist yet, so it is listed as missing rather than advertised.</p>
+      </div>
+
+      <div class="scope-grid">
+        <div class="scope-col">
+          <h3 class="scope-head"><svg class="i i-yes" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8.5 3.2 3.2L13 5"/></svg> Runs today</h3>
+          <ul class="scope-list">
+            <li>SDXL text-to-image with nine samplers, v-pred or eps, CFG, spacing, rescale and dynamic thresholding</li>
+            <li>img2img and inpaint on the real VAE encoder, with the untouched region blended every step</li>
+            <li>IP-Adapter image prompts and LoRA merges at load time</li>
+            <li>GGUF causal decoders, dense or mixture-of-experts: Llama, Qwen2, Qwen3, Mixtral, Qwen2/3-MoE, Gemma 3</li>
+            <li>Audio chain — trim, normalise, resample, reverb, spectrogram</li>
+            <li>HTTP API, browser studio, LAN access from a phone</li>
+            <li>SDF voxel to triangle mesh, and the Direct3D-V3 sparse denoiser</li>
+          </ul>
+        </div>
+        <div class="scope-col">
+          <h3 class="scope-head"><svg class="i i-no" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h9"/></svg> Not yet</h3>
+          <ul class="scope-list">
+            <li>Encoder-only embedding models</li>
+            <li>Encoder-decoder translation and summarisation — cross-attention needs its own kernels</li>
+            <li>Hybrid linear attention (Gated DeltaNet, Qwen3.5 / Qwen3-Next)</li>
+            <li>Vision towers (mmproj) for image understanding</li>
+            <li>SentencePiece tokenizers, MLA, multi-token speculative decoding</li>
+            <li>Mel-VAE and DiT audio generation — the audio path processes, it does not generate</li>
+            <li>Step1X-3D and Hunyuan3D sampling: the probe reads their headers, nothing more</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section band" id="build" aria-labelledby="build-title">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2 id="build-title">Two commands, and a card from 2017.</h2>
+        <p class="sec-lede">Building needs a C++20 compiler and the Vulkan SDK for <code>glslc</code>. A released binary does not: on first run it compiles the bundled GLSL into a per-user cache and verifies the SPIR-V by reading back the magic.</p>
+      </div>
+
+      <div class="build-grid">
+        <div class="card code-card">
+<pre class="code code-ink"><code><span class="c-p">$</span> <span class="c-f">cmake</span> -B build -DCMAKE_BUILD_TYPE=Release
+<span class="c-p">$</span> <span class="c-f">cmake</span> --build build</code></pre>
+          <div class="targets">
+            <div><span>infervkcore</span><span>static library, no CLI, no sockets</span></div>
+            <div><span>infervk</span><span>image CLI · lm / image / audio / server dispatch</span></div>
+            <div><span>infervk-lm</span><span>GGUF language models</span></div>
+            <div><span>infervk-audio</span><span>audio pipeline</span></div>
+            <div><span>infervk-server</span><span>HTTP API and the studio</span></div>
+          </div>
+        </div>
+
+        <div class="build-side">
+          <div class="build-actions">
+            <a class="btn btn-primary" href="https://github.com/SegmentationFish/InferVk/releases">Download v0.4.6</a>
+            <a class="btn btn-secondary" href="https://github.com/SegmentationFish/InferVk/blob/main/CHANGELOG.md">Read the changelog</a>
+          </div>
+          <div class="license">
+            <h3>AGPLv3, and it means it</h3>
+            <p>Use it, study it, ship a modified build — but if you serve that build to users over a network, the source goes with it. There is no warranty, and there are no weights in this repository.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
 </main>
 
-<script src="script.js"></script>
+<footer class="footer">
+  <div class="wrap footer-inner">
+    <div class="footer-brand">
+      <svg class="footer-mark" viewBox="0 0 707 119" aria-hidden="true">
+        <g class="brand-ink"><path d="m0 118.5v-117.7h18.4v117.7z"/><path d="m58.3 30.5-.4 88h-17.6v-117.7h19.2l50.3 64.2 9.5 12.2 3.5 4.6v.8h.8v-81.8h17.6v117.7h-13.7l-16.7-21.4-10.1-12.7-5.5-7.1-5.4-6.6-11.6-14.8-11.3-14.3-4.7-5.8z"/><path d="m158.8 118.5v-117.7h82.2v16.8h-64.6v32.5h57.2v16h-57.2v52.4z"/><path d="m253.5 118.5v-117.7h82.2v16.8h-64.6v32.5h58.7v16h-58.7v36.4h64.6v16z"/><path d="m404.9 70c2.7 4.2 35.6 48.5 35.6 48.5h-22.3s-23.2-31-34.8-46.5q-9-.2-18-.4v46.9h-17.2v-63.7c11.8-.1 42.8-.2 46.6-.2 3.4 0 7.3.2 10.6-.8 1.3-.4 2.4-1 3.6-1.7 3.9-2.3 6.5-5.3 8.2-9.5.9-2.4 1.2-4.8 1.2-7.3-.2-7.8-4.5-13.9-11.9-16.5-5.1-1.8-10.8-1.4-16.1-1.4-3.9 0-32-.2-42.2-.2v-16.4c10.9-.1 21.7-.1 32.6-.1 16.3-.1 34.5-1.7 46.7 11.3 4 4.3 6.7 9.4 8.1 15 2.4 9.8 1.3 19.7-4.2 28.3-1.7 2.7-3.9 5.4-6.4 7.4-4.3 3.4-10.1 6.1-15.5 7-1.5.3-3 .3-4.6.3z"/></g>
+        <g class="brand-accent"><path d="m466.7 0h23.1l51.2 109.9-3 8.6h-16.9z"/><path d="m544.2 103.7-11.3-24.2 35.2-79.5h22.7z"/><path d="m601.3 118.5v-118.5h20.8v118.5z"/><path d="m704.5.4-48.9 56.3 50.5 62.2h-26.3l-50-61.4 49.3-57.1z"/></g>
+      </svg>
+      <p>Diffusion, audio and language-model inference on a self-built Vulkan compute engine.</p>
+    </div>
+    <nav class="footer-links" aria-label="Project links">
+      <div>
+        <h2 class="footer-head">Project</h2>
+        <a href="https://github.com/SegmentationFish/InferVk">GitHub</a>
+        <a href="https://github.com/SegmentationFish/InferVk/releases">Releases</a>
+        <a href="https://github.com/SegmentationFish/InferVk/blob/main/CHANGELOG.md">Changelog</a>
+      </div>
+      <div>
+        <h2 class="footer-head">Documentation</h2>
+        <a href="https://github.com/SegmentationFish/InferVk/blob/main/README.md">README</a>
+        <a href="https://github.com/SegmentationFish/InferVk/blob/main/HANDOVER.md">Architecture notes</a>
+        <a href="https://github.com/SegmentationFish/InferVk/blob/main/LICENSE">License</a>
+      </div>
+    </nav>
+  </div>
+  <div class="wrap footer-fine">
+    <p>InferVK 0.4.6 · AGPLv3 · volk by Arseny Kapoulkine (MIT) · Inter Tight and JetBrains Mono (OFL)</p>
+    <p>No model weights are included or redistributed.</p>
+  </div>
+</footer>
+
+<script src="script.js" defer></script>
 </body>
 </html>
