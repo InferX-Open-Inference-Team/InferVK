@@ -253,7 +253,9 @@ build/infervk.exe image --arch zimage \
 ```
 
 `--arch zimage` defaults to 9 steps and CFG 1 (one transformer pass); `--steps` / `--cfg` still override.
-Canvas edges must be multiples of 16. CFG > 1 runs a second Qwen encoding and a second transformer pass.
+Canvas edges must be multiples of 16. CFG > 1 runs a second Qwen encoding and a second transformer pass
+(196 s instead of 97 s at 512²/9 steps) and stays well behaved — the sampler trace sweeps
+`corr(lat, pred)` -0.385 → +0.728 instead of -0.774 → +0.546, and the composition is noticeably cleaner.
 The 3.9 GB weight pool is split into a 2 GiB primary arena plus spill chunks, which is what lets it load
 under WDDM at all; keep `--step-mb` at 384 or above for 512² and free system RAM before loading, since
 256 MB is not enough for the joint-attention blocks.
