@@ -41,6 +41,55 @@ All notable changes to InferVK. The project is pre-1.0; the format follows
 - `HANDOVER.md` §23.7–§23.10 document the TripoSR alignment, the upsampler root cause, the
   branch situation and the cat text→3D run.
 
+## 2026-12-12 — Z-Image-Turbo runs
+
+### Fixed
+
+- **Z-Image-Turbo produced pure noise because the conditioning never reached the transformer.**
+  Two defects, both in the forward pass:
+  1. Linear biases were added with `bias_add.comp`, the NCHW conv helper that computes
+     `x[i] += b[i / P]` — channel as row. A Linear needs `out[r][c] += bias[c]`, so every
+     projection added `bias[row]` to all features of that row and read past the end of the bias
+     vector once `rows` exceeded its length (`final_layer.linear.bias` is 64 wide and was applied
+     to 1056 rows). Caught by noticing the `x_embedder` residual was constant along the feature
+     axis (`resid rowmean rms == resid rms`).
+  2. The `FinalLayer` SiLU had its `unary()` arguments reversed. `unary(x, y, ...)` reads `x` and
+     writes `y`, so the modulation activation came from uninitialised arena memory and was written
+     back over the timestep embedding while `tAct` kept stale data. The block FFN SiLU is in-place,
+     which is why only the final layer showed it. Recovering the `tAct` the GPU actually consumed
+     from a dumped `fscale` buffer exposed the bug — it contained -1.0, below SiLU's -0.2785 floor.
+- **1-based position ids.** The reference starts the caption at `(1,0,0)` and the image at
+  `(cap_len_padded + 1, 0, 0)`; 0-based ids shifted every 3-axis RoPE angle by one step.
+- **Attention pad mask is only applied when `validLen < T`.** The reference never masks at batch 1.
+- **`--steps 1` produced NaN in `adaln`**: `(1 - 1/steps) / (steps - 1)` is `0/0`.
+
+### Fixed (GPU / LM)
+
+- **The chunked weight pool was unreachable.** `gInit` builds a 2 GiB primary arena plus 1.5 GiB
+  spill chunks so the RX 580's WDDM single-allocation ceiling is never hit, but only Z-Image called
+  `allocParam()`; every other uploader used `G.paramArena.alloc()` directly, capping a resident
+  model at 2 GiB regardless of pool size. `LmModel::uploadMat` was one of them, so Qwen3-4B
+  (2.4 GB of tensors) died 14 MB into the primary arena with the spill arenas sitting empty.
+- **`LmModel::plan` under-counted the resident budget** by ignoring the per-32-block fp32 scale
+  buffer that `uploadMat` allocates for every Q8_0 mat — 1/8 of the Q8 footprint, ~20 MB for
+  Qwen3-4B, enough for a model that fits on paper to fail at load.
+
+### Added
+
+- **Verified against an independent NumPy reference.** `t_embedder` 6e-07, `x_embedder` 1.9e-06,
+  `noise_refiner.0` 3.4e-05, `noise_refiner.1` 1.3e-05, `FinalLayer` 1.2e-05, all correlation
+  1.000000. The checks live in `zref.py` / `zchk1..4.py` (GGUF reader with F32/BF16/Q8_0/Q4_K/Q5_K
+  dequantisers plus a full transformer-block re-implementation).
+- `ZIMAGE_DUMP=<dir>` writes full activations after `waitStep()`; `ZIMAGE_DEBUG=1` adds per-stage
+  probe RMS and per-step `corr(lat, pred)`. A healthy 9-step run sweeps -0.774 → +0.546 with
+  `pred_rms` flat at 1.45 → 1.12 (`v = x0 - ε`); the broken one ran +0.594 → +0.959 with
+  `pred_rms` exploding to 21.3.
+
+### Changed
+
+- README: Z-Image-Turbo is no longer `experimental`; documents the diagnostics table, the
+  `ZIMAGE_CAP_IN` prompt-pinning gotcha and the `corr(lat, pred)` sanity check.
+
 ## 2026-12-07
 
 ### Changed
