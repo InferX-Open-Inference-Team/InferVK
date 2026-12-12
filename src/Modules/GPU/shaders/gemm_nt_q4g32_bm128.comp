@@ -1,0 +1,99 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 InferX Open Inference Team
+// sdvk - see LICENSE at the repository root. No warranty.
+// C[M,N] = A[M,K] * B[N,K]^T ; A fp32 row-major, B packed W4A16 (group 32).
+//
+// 128x128 tile, 8x8 accumulator per thread: four shared loads (two vec4 per operand) feed 64
+// multiply-adds, against 8 loads per 16 in the 4x4 schedule of gemm_nt_q4g32. BK=16 keeps the
+// two shared tiles at 16.9 KB so the kernel still fits a 32 KB shared-memory budget; BK=32 was
+// measured 2.3x slower because 33.8 KB halves the resident workgroups.
+// 1536x3072x3072 on an RX 580 2048SP: 9.8 ms / 2.95 TFLOP/s, against 22.9 ms / 1.27 for the
+// 4x4 kernel and 18.0 ms / 1.61 for gemm_nt_q8_v.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer Bq { uint bq[]; };
+layout(binding = 2) writeonly buffer C { float c[]; };
+layout(binding = 3) readonly buffer S { uint sc[]; };
+layout(push_constant) uniform PC { uint M; uint N; uint K; uint mode;
+                                  uint sA; uint sB; uint sC; uint batch;
+                                  uint lda; uint ldb; uint ldc; uint pad; } pc;
+const uint BM = 128, BN = 128, BK = 16, TM = 8, TN = 8;
+const uint PA = BM + 4, PB = BN + 4;
+shared float As[BK][PA];
+shared float Bs[BK][PB];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y;
+    uint bx = gl_WorkGroupID.x, by = gl_WorkGroupID.y, zo = gl_WorkGroupID.z;
+    uint ao = zo * pc.sA, co = zo * pc.sC;
+    uint lda = pc.lda == 0u ? pc.K : pc.lda;
+    uint ldc = pc.ldc == 0u ? pc.N : pc.ldc;
+
+    float acc[TM][TN];
+    for (uint i = 0; i < TM; i++)
+        for (uint j = 0; j < TN; j++) acc[i][j] = 0.0;
+
+    uint nTiles = (pc.K + BK - 1u) / BK;
+    for (uint t = 0; t < nTiles; t++) {
+        uint kBase = t * BK;
+        // A: 512 float4 groups, two per thread
+        for (uint e = ty * 16u + tx; e < BM * BK / 4u; e += 256u) {
+            uint r = e >> 2u, cc = (e & 3u) * 4u;
+            uint gr = by * BM + r, gc = kBase + cc;
+            if (gr < pc.M && gc + 3u < pc.K) {
+                As[cc + 0u][r] = a[ao + gr * lda + gc + 0u];
+                As[cc + 1u][r] = a[ao + gr * lda + gc + 1u];
+                As[cc + 2u][r] = a[ao + gr * lda + gc + 2u];
+                As[cc + 3u][r] = a[ao + gr * lda + gc + 3u];
+            } else {
+                As[cc + 0u][r] = 0.0; As[cc + 1u][r] = 0.0;
+                As[cc + 2u][r] = 0.0; As[cc + 3u][r] = 0.0;
+            }
+        }
+        // B: 256 words, one per thread
+        {
+            uint e = ty * 16u + tx;
+            uint r = e >> 1u, cc = (e & 1u) * 8u;
+            uint gr = bx * BN + r, gc = kBase + cc;
+            if (gr < pc.N && gc + 7u < pc.K) {
+                uint fl = gr * pc.K + gc;
+                uint w = bq[fl >> 3u];
+                uint g = fl >> 5u;
+                vec2 h = unpackHalf2x16(sc[g >> 1u]);
+                float s = ((g & 1u) != 0u) ? h.y : h.x;
+                Bs[cc + 0u][r] = float(int((w & 0xFu) ^ 8u) - 8) * s;
+                Bs[cc + 1u][r] = float(int(((w >> 4u) & 0xFu) ^ 8u) - 8) * s;
+                Bs[cc + 2u][r] = float(int(((w >> 8u) & 0xFu) ^ 8u) - 8) * s;
+                Bs[cc + 3u][r] = float(int(((w >> 12u) & 0xFu) ^ 8u) - 8) * s;
+                Bs[cc + 4u][r] = float(int(((w >> 16u) & 0xFu) ^ 8u) - 8) * s;
+                Bs[cc + 5u][r] = float(int(((w >> 20u) & 0xFu) ^ 8u) - 8) * s;
+                Bs[cc + 6u][r] = float(int(((w >> 24u) & 0xFu) ^ 8u) - 8) * s;
+                Bs[cc + 7u][r] = float(int(((w >> 28u) & 0xFu) ^ 8u) - 8) * s;
+            } else {
+                for (uint i = 0u; i < 8u; i++) Bs[cc + i][r] = 0.0;
+            }
+        }
+        barrier();
+        for (uint k = 0; k < BK; k++) {
+            vec4 a0 = vec4(As[k][ty * TM + 0u], As[k][ty * TM + 1u], As[k][ty * TM + 2u], As[k][ty * TM + 3u]);
+            vec4 a1 = vec4(As[k][ty * TM + 4u], As[k][ty * TM + 5u], As[k][ty * TM + 6u], As[k][ty * TM + 7u]);
+            vec4 b0 = vec4(Bs[k][tx * TN + 0u], Bs[k][tx * TN + 1u], Bs[k][tx * TN + 2u], Bs[k][tx * TN + 3u]);
+            vec4 b1 = vec4(Bs[k][tx * TN + 4u], Bs[k][tx * TN + 5u], Bs[k][tx * TN + 6u], Bs[k][tx * TN + 7u]);
+#define ROW(R, AV)                                                                          \
+    acc[R][0] += AV * b0.x; acc[R][1] += AV * b0.y;                                          \
+    acc[R][2] += AV * b0.z; acc[R][3] += AV * b0.w;                                          \
+    acc[R][4] += AV * b1.x; acc[R][5] += AV * b1.y;                                          \
+    acc[R][6] += AV * b1.z; acc[R][7] += AV * b1.w;
+            ROW(0, a0.x) ROW(1, a0.y) ROW(2, a0.z) ROW(3, a0.w)
+            ROW(4, a1.x) ROW(5, a1.y) ROW(6, a1.z) ROW(7, a1.w)
+#undef ROW
+        }
+        barrier();
+    }
+    for (uint i = 0; i < TM; i++)
+        for (uint j = 0; j < TN; j++) {
+            uint gr = by * BM + ty * TM + i, gc = bx * BN + tx * TN + j;
+            if (gr < pc.M && gc < pc.N) c[co + gr * ldc + gc] = acc[i][j];
+        }
+}

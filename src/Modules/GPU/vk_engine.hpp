@@ -57,6 +57,7 @@ public:
     VkBuffer buffer() const { return buffer_; }
     void* mapPtr() const { return mapped_; }
     VkDeviceMemory memory() const { return mem_; }
+    bool hostVisible() const { return hostVisible_; }
 
 private:
     void grow(uint64_t need);
@@ -103,7 +104,7 @@ public:
 
     // loads and compiles all kernels listed in KERNELS (see .cpp) from dir/name.spv
     void loadKernels(const std::string& spvDir);
-    void initArenas(uint64_t stepBytes, uint64_t scratchBytes);
+    void initArenas(uint64_t stepBytes, uint64_t scratchBytes, bool hostActivations = false);
 
     // ---- per-step command recording ----
     void beginStep();  // resets arenas + begins a new command recording
@@ -164,11 +165,14 @@ public:
     // A driver can cap a single allocation (this RX 580 refuses more than 4 GiB), so weights too
     // large for one scratch pool are split across this second one. Sized on first use.
     Arena& weightArena(uint64_t bytes);
+    void releaseWeightArena() { weightArena_.destroy(); }
     Arena& stagingArena() { return stagingArena_; }
     VkDevice device() const { return dev_; }
     VkPhysicalDevice physDevice() const { return phys_; }
     const std::string& deviceName() const { return deviceName_; }
     uint64_t deviceLocalMb() const { return deviceLocalMb_; }
+    // usable device-local bytes right now (VK_EXT_memory_budget when available)
+    uint64_t deviceLocalBudget();
     // Vulkan subgroup properties; the fused-attention kernels assume >=32-wide groups.
     uint32_t subgroupSize() const { return subgroupSize_; }
     bool subgroupCompute() const { return subgroupCompute_; }
@@ -259,6 +263,7 @@ private:
     int devIndex_ = 0;
     std::string deviceName_;
     uint64_t deviceLocalMb_ = 0;
+    bool memBudget_ = false;
 };
 
 // Enumerate compute-capable Vulkan devices as "index|name|vramMB".

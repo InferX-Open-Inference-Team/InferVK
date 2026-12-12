@@ -44,12 +44,15 @@ void fusedAttention(Engine& eng, const FusedAttnArgs& a) {
     }
     uint32_t hd = a.C / a.heads;
     const char* simple = std::getenv("INFERVK_ATTN_SIMPLE");
-    // fused_attn_tiled is loaded opportunistically (some drivers report a conservative shared
-    // memory limit but accept the pipeline). INFERVK_ATTN_TILED=0 forces the smaller kernel.
+    // Fused tiled kernels are loaded opportunistically: 64-row tiles need ~50 KB of shared and
+    // 32-row tiles need ~12.7 KB, so cards with a 32 KB limit still get a register-tiled path.
+    // INFERVK_ATTN_TILED=0 forces the small non-tiled kernel.
     const char* forceTiled = std::getenv("INFERVK_ATTN_TILED");
     bool wantTiled = (hd == 64) && a.Tk >= 256 && !(simple && simple[0] == '1');
     if (forceTiled) wantTiled = forceTiled[0] == '1';
-    bool tiled = wantTiled && eng.hasKernel("fused_attn_tiled");
+    const char* tiled64 = wantTiled && eng.hasKernel("fused_attn_tiled") ? "fused_attn_tiled" : nullptr;
+    const char* tiled32 = wantTiled && !tiled64 && eng.hasKernel("fused_attn_tiled32")
+                              ? "fused_attn_tiled32" : nullptr;
     FaPush pc{};
     pc.Tq = a.Tq;
     pc.Tk = a.Tk;
@@ -58,8 +61,16 @@ void fusedAttention(Engine& eng, const FusedAttnArgs& a) {
     pc.hd = hd;
     pc.causal = a.causal ? 1u : 0u;
     pc.scale = 1.0f / std::sqrt((float)hd);
-    if (tiled) {
-        eng.dispatch("fused_attn_tiled", {a.q, a.k, a.v, a.out}, &pc, ceilDiv(a.Tq, 64), a.heads);
+    if (const char* dbg = std::getenv("INFERVK_ATTN_DEBUG")) {
+        if (dbg[0] == '1')
+            std::fprintf(stderr, "[attn] Tq=%u Tk=%u C=%u hd=%u -> %s\n", a.Tq, a.Tk, a.C, hd,
+                         tiled64 ? tiled64 : (tiled32 ? tiled32 : "fused_attn"));
+    }
+    if (tiled64) {
+        eng.dispatch(tiled64, {a.q, a.k, a.v, a.out}, &pc, ceilDiv(a.Tq, 64), a.heads);
+    } else if (tiled32) {
+        // 32 query rows per workgroup; same push layout as the 64-row variant.
+        eng.dispatch(tiled32, {a.q, a.k, a.v, a.out}, &pc, ceilDiv(a.Tq, 32), a.heads);
     } else {
         eng.dispatch("fused_attn", {a.q, a.k, a.v, a.out}, &pc, ceilDiv(a.Tq, kQueriesPerWg), a.heads);
     }

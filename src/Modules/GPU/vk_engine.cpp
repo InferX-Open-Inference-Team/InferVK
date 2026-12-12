@@ -63,6 +63,8 @@ static const KernelDef KERNELS[] = {
     {"gemm_nt_q8_v_bk32", 4, 48, 0x4},
     {"gemm_nt_q8_v_bm128_bk32", 4, 48, 0x4},
     {"gemm_nt_q4k", 3, 48, 0x4},
+    {"gemm_nt_q4g32", 4, 48, 0x4},
+    {"gemm_nt_q4g32_bm128", 4, 48, 0x4},
     {"gemm_nt_fp8", 3, 48, 0x4},
     {"modulate", 4, 32, 0x8},
     {"rope_axis", 3, 48, 0x3},
@@ -144,6 +146,8 @@ static const KernelDef KERNELS[] = {
     // 49,920 B of shared memory: some drivers report a lower limit but accept the pipeline,
     // so load it opportunistically and fall back to fused_attn when creation fails.
     {"fused_attn_tiled", 4, 36, 0x8, true},
+    // 12,672 B of shared: a 32x32 register-tiled variant for cards with a 32 KB limit.
+    {"fused_attn_tiled32", 4, 36, 0x8, true},
     {"moe_route", 3, 16, 0x6},
     {"lm_mask", 1, 16, 0x1},
     {"glu", 2, 12, 0x2},
@@ -416,8 +420,12 @@ void Engine::init() {
     vkEnumerateDeviceExtensionProperties(phys_, nullptr, &en, nullptr);
     std::vector<VkExtensionProperties> exts(en);
     vkEnumerateDeviceExtensionProperties(phys_, nullptr, &en, exts.data());
-    for (auto& e : exts)
+    for (auto& e : exts) {
         if (std::strcmp(e.extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) == 0) pushDesc_ = true;
+        // WDDM reports the whole VRAM as the heap size and then refuses allocations far below it;
+        // the budget extension is the only way to see what the OS actually allows right now.
+        if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) memBudget_ = true;
+    }
     if (!pushDesc_) {
         std::fprintf(stderr, "VK_KHR_push_descriptor not supported\n");
         std::exit(1);
@@ -428,12 +436,13 @@ void Engine::init() {
     qi.queueFamilyIndex = qfam_;
     qi.queueCount = 1;
     qi.pQueuePriorities = &prio;
-    const char* dexts[] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+    std::vector<const char*> dexts{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+    if (memBudget_) dexts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qi;
-    dci.enabledExtensionCount = 1;
-    dci.ppEnabledExtensionNames = dexts;
+    dci.enabledExtensionCount = (uint32_t)dexts.size();
+    dci.ppEnabledExtensionNames = dexts.data();
     VK_CHECK(vkCreateDevice(phys_, &dci, nullptr, &dev_));
     volkLoadDevice(dev_);
     vkGetDeviceQueue(dev_, qfam_, 0, &queue_);
@@ -537,6 +546,26 @@ void Engine::destroy() {
 
 Engine::~Engine() { destroy(); }
 
+// Device-local memory the OS is currently willing to hand out. Falls back to the reported heap
+// size when VK_EXT_memory_budget is missing; callers that want to pre-flight a multi-GB
+// allocation should prefer this over deviceLocalMb().
+uint64_t Engine::deviceLocalBudget() {
+    if (memBudget_) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT bp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+        mp2.pNext = &bp;
+        vkGetPhysicalDeviceMemoryProperties2(phys_, &mp2);
+        uint64_t best = 0;
+        for (uint32_t i = 0; i < mp2.memoryProperties.memoryHeapCount; i++) {
+            if (!(mp2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+            if (bp.heapBudget[i] > bp.heapUsage[i])
+                best = std::max(best, (uint64_t)(bp.heapBudget[i] - bp.heapUsage[i]));
+        }
+        if (best) return best;
+    }
+    return deviceLocalMb_ << 20;
+}
+
 Arena& Engine::weightArena(uint64_t bytes) {
     if (weightArena_.cap() >= bytes) return weightArena_;
     // Same backoff as initArenas: the driver may round up, or refuse a single allocation outright.
@@ -553,13 +582,14 @@ Arena& Engine::weightArena(uint64_t bytes) {
     throw OomError("weight arena could not be allocated");
 }
 
-void Engine::initArenas(uint64_t stepBytes, uint64_t scratchBytes) {
+void Engine::initArenas(uint64_t stepBytes, uint64_t scratchBytes, bool hostActivations) {
     // Tiled decode re-enters here once per tile. Allocating a fresh multi-GB VkDeviceMemory on
     // every tile exhausted the driver's commit charge even when each tile's budget was modest.
     // Reuse pools that already fit, but shrink when a much smaller budget is requested so a
     // failed full decode does not keep its large arena pinned during the tiled retry.
     bool reuse = stepArena_.cap() >= stepBytes && stepBytes * 2 >= stepArena_.cap() &&
-                 scratchArena_.cap() >= scratchBytes && scratchBytes * 2 >= scratchArena_.cap();
+                 scratchArena_.cap() >= scratchBytes && scratchBytes * 2 >= scratchArena_.cap() &&
+                 stepArena_.hostVisible() == hostActivations && scratchArena_.hostVisible() == hostActivations;
     if (reuse) {
         stepArena_.reset();
         scratchArena_.reset();
@@ -569,7 +599,7 @@ void Engine::initArenas(uint64_t stepBytes, uint64_t scratchBytes) {
         // therefore fails even though the numbers add up, so step down on failure instead of dying.
         for (;;) {
             try {
-                stepArena_.init(dev_, phys_, stepBytes, true, false);
+                stepArena_.init(dev_, phys_, stepBytes, !hostActivations, hostActivations);
                 break;
             } catch (const OomError& e) {
                 // Fine-grained backoff: for large (>512 MB) allocations, step down by 128 MB
@@ -591,7 +621,7 @@ void Engine::initArenas(uint64_t stepBytes, uint64_t scratchBytes) {
         }
         for (;;) {
             try {
-                scratchArena_.init(dev_, phys_, scratchBytes, true, false);
+                scratchArena_.init(dev_, phys_, scratchBytes, !hostActivations, hostActivations);
                 break;
             } catch (const OomError&) {
                 uint64_t next;
@@ -1272,7 +1302,17 @@ void Engine::dispatch(const char* kernelName, const std::vector<BufRef>& bufs, c
     vkCmdDispatch(stepCmd_, gx, gy, gz);
     if (kp) {
         vkCmdWriteTimestamp(stepCmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool_, kpCount_ + 1);
-        kpNames_.push_back(kernelName);
+        // Optional per-shape key: the same GEMM runs with M=1 and M=4608, and one aggregate
+        // hides which shape costs the time. Default table stays compact.
+        static const bool shapeKey = std::getenv("OFC_KERNEL_PROFILE_SHAPES") != nullptr;
+        if (shapeKey && k.pushSize >= 12 && push) {
+            const uint32_t* p = (const uint32_t*)push;
+            char label[96];
+            std::snprintf(label, sizeof label, "%s %ux%ux%u", kernelName, p[0], p[1], p[2]);
+            kpNames_.push_back(label);
+        } else {
+            kpNames_.push_back(kernelName);
+        }
         kpCount_ += 2;
     }
     lastKernel_ = kernelName;
@@ -1307,7 +1347,17 @@ void Engine::dispatchIndirect(const char* kernelName, const std::vector<BufRef>&
     vkCmdDispatchIndirect(stepCmd_, argsBuf.buf, argsBuf.offset);
     if (kp) {
         vkCmdWriteTimestamp(stepCmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool_, kpCount_ + 1);
-        kpNames_.push_back(kernelName);
+        // Optional per-shape key: the same GEMM runs with M=1 and M=4608, and one aggregate
+        // hides which shape costs the time. Default table stays compact.
+        static const bool shapeKey = std::getenv("OFC_KERNEL_PROFILE_SHAPES") != nullptr;
+        if (shapeKey && k.pushSize >= 12 && push) {
+            const uint32_t* p = (const uint32_t*)push;
+            char label[96];
+            std::snprintf(label, sizeof label, "%s %ux%ux%u", kernelName, p[0], p[1], p[2]);
+            kpNames_.push_back(label);
+        } else {
+            kpNames_.push_back(kernelName);
+        }
         kpCount_ += 2;
     }
     lastKernel_ = kernelName;

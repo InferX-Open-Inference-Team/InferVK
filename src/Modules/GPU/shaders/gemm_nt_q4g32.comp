@@ -1,0 +1,77 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 InferX Open Inference Team
+// sdvk - see LICENSE at the repository root. No warranty.
+// C[M,N] = A[M,K] * B[N,K]^T ; A fp32 row-major, B packed W4A16 (group 32).
+// B is [N, K/2] U8 with two signed nibbles per byte and [N, K/32] F16 scales.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer Bq { uint bq[]; };
+layout(binding = 2) writeonly buffer C { float c[]; };
+layout(binding = 3) readonly buffer S { uint sc[]; };
+layout(push_constant) uniform PC { uint M; uint N; uint K; uint mode;
+                                  uint sA; uint sB; uint sC; uint batch;
+                                  uint lda; uint ldb; uint ldc; uint pad; } pc;
+const uint BM = 64, BN = 64, BK = 16, TM = 4, TN = 4;
+shared float As[BM][BK + 1];
+shared float Bs[BN][BK + 1];
+
+float deqB(uint fi) {
+    uint byteIndex = fi >> 1u;
+    uint w = bq[byteIndex >> 2u];
+    uint byte = (w >> ((byteIndex & 3u) * 8u)) & 0xFFu;
+    uint nib = ((fi & 1u) != 0u) ? (byte >> 4u) : (byte & 0x0Fu);
+    int q = int(nib);
+    if (q > 7) q -= 16;
+    uint group = fi >> 5u;
+    vec2 h = unpackHalf2x16(sc[group >> 1u]);
+    float scale = ((group & 1u) != 0u) ? h.y : h.x;
+    return float(q) * scale;
+}
+
+void main() {
+    uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y;
+    uint bx = gl_WorkGroupID.x, by = gl_WorkGroupID.y, zo = gl_WorkGroupID.z;
+    uint ao = zo * pc.sA, co = zo * pc.sC;
+    uint lda = pc.lda == 0u ? pc.K : pc.lda;
+    uint ldc = pc.ldc == 0u ? pc.N : pc.ldc;
+
+    float acc[TM][TN];
+    for (uint i = 0; i < TM; i++)
+        for (uint j = 0; j < TN; j++) acc[i][j] = 0.0;
+
+    uint nTiles = (pc.K + BK - 1u) / BK;
+    for (uint t = 0; t < nTiles; t++) {
+        uint kBase = t * BK;
+        for (uint e = ty * 16u + tx; e < BM * BK / 4u; e += 256u) {
+            uint r = (e * 4u) / BK, cc = (e * 4u) % BK;
+            uint gr = by * BM + r, gc = kBase + cc;
+            As[r][cc + 0u] = (gr < pc.M && gc + 0u < pc.K) ? a[ao + gr * lda + gc] : 0.0;
+            As[r][cc + 1u] = (gr < pc.M && gc + 1u < pc.K) ? a[ao + gr * lda + gc + 1u] : 0.0;
+            As[r][cc + 2u] = (gr < pc.M && gc + 2u < pc.K) ? a[ao + gr * lda + gc + 2u] : 0.0;
+            As[r][cc + 3u] = (gr < pc.M && gc + 3u < pc.K) ? a[ao + gr * lda + gc + 3u] : 0.0;
+        }
+        for (uint e = ty * 16u + tx; e < BN * BK / 4u; e += 256u) {
+            uint r = (e * 4u) / BK, cc = (e * 4u) % BK;
+            uint gr = bx * BN + r, gc = kBase + cc;
+            Bs[r][cc + 0u] = (gr < pc.N && gc + 0u < pc.K) ? deqB(gr * pc.K + gc) : 0.0;
+            Bs[r][cc + 1u] = (gr < pc.N && gc + 1u < pc.K) ? deqB(gr * pc.K + gc + 1u) : 0.0;
+            Bs[r][cc + 2u] = (gr < pc.N && gc + 2u < pc.K) ? deqB(gr * pc.K + gc + 2u) : 0.0;
+            Bs[r][cc + 3u] = (gr < pc.N && gc + 3u < pc.K) ? deqB(gr * pc.K + gc + 3u) : 0.0;
+        }
+        barrier();
+        for (uint k = 0; k < BK; k++) {
+            float av[TM], bv[TN];
+            for (uint i = 0; i < TM; i++) av[i] = As[ty * TM + i][k];
+            for (uint j = 0; j < TN; j++) bv[j] = Bs[tx * TN + j][k];
+            for (uint i = 0; i < TM; i++)
+                for (uint j = 0; j < TN; j++) acc[i][j] += av[i] * bv[j];
+        }
+        barrier();
+    }
+    for (uint i = 0; i < TM; i++)
+        for (uint j = 0; j < TN; j++) {
+            uint gr = by * BM + ty * TM + i, gc = bx * BN + tx * TN + j;
+            if (gr < pc.M && gc < pc.N) c[co + gr * ldc + gc] = acc[i][j];
+        }
+}

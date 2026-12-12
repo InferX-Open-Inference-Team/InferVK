@@ -77,6 +77,7 @@ gemm_nn_q8.spv gemm_nn_q8.comp
 gemm_nn_q8_v.spv gemm_nn_q8_v.comp
 fused_attn.spv fused_attn.comp
 fused_attn_tiled.spv fused_attn_tiled.comp
+fused_attn_tiled32.spv fused_attn_tiled32.comp
 mask_mul.spv mask_mul.comp
 softmax_strided.spv softmax_strided.comp
 add_scaled.spv add_scaled.comp
@@ -93,6 +94,8 @@ sa_causal_mask.spv sa_causal_mask.comp
 
 # joint-attention DiT (Flux / SD3): fp8 weights, adaLN modulation, 3-axis RoPE, T5 bias
 gemm_nt_fp8.spv gemm_nt_fp8.comp
+gemm_nt_q4g32.spv gemm_nt_q4g32.comp
+gemm_nt_q4g32_bm128.spv gemm_nt_q4g32_bm128.comp
 modulate.spv modulate.comp
 rope_axis.spv rope_axis.comp
 attn_bias.spv attn_bias.comp
