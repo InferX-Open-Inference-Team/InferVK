@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // causal mask for a prefill chunk: query row qr (0..qrows-1) sits at absolute position off+qr,
 // so key column c is masked when c > off+qr. rows = heads*qrows.

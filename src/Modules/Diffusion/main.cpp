@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // Command line front end. Everything here maps argv onto GenParams and prints human output;
 // the image itself is produced by sdxl::run(), the same call the HTTP bridge makes.

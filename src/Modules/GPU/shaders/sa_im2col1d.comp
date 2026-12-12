@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // sdvk - see LICENSE at the repository root. No warranty.
 // im2col for 1-D convolution: col[(c*K + k), o] = x[c, o*stride + k - pad]
 // x is [C, L] row major, col is [(C*K), O] row major. Out-of-range taps read 0.

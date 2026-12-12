@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // Local mesh output stage for the 3D generators (Direct3D-V3, Hunyuan3D, Step1X).
 // Takes a dense SDF voxel grid and extracts an oriented triangle surface, then writes

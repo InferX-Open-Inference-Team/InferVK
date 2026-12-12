@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // sdvk - see LICENSE at the repository root. No warranty.
 // c[i] = a[i] + s*b[i] in one pass. IP-Adapter adds its scaled attention output to the text
 // attention output before the output projection; doing it here avoids a temporary and a

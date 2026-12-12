@@ -88,7 +88,7 @@ Targets:
 Turn the front ends off with `-DINFERVK_BUILD_CLI=OFF` / `-DINFERVK_BUILD_SERVER=OFF`.
 
 Ready-to-run launchers are not kept in this repository. Official builds are attached to
-[GitHub Releases](https://github.com/SegmentationFish/InferVk/releases); build them locally with two CPack
+[GitHub Releases](https://github.com/InferX-Open-Inference-Team/InferVK/releases); build them locally with two CPack
 generators:
 
 - **Binary** — `cmake --build build --target package` (or `cpack -G ZIP` inside `build/`) produces

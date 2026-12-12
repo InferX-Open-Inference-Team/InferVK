@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // sdvk - see LICENSE at the repository root. No warranty.
 // rowwise softmax over `cols`, one workgroup per row. Unlike softmax_fwd this reads and writes
 // through the same linear buffer (x may be a slice of a bigger allocation).

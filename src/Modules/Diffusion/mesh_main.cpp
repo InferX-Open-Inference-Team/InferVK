@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // infervk-3d: local 3D mesh stage. Extracts an iso-surface from an SDF voxel grid and
 // writes glTF/PLY. Feeds the output stage of Direct3D-V3 / Hunyuan3D / Step1X-3D.

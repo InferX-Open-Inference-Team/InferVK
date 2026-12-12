@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // Zero-dependency WAV reader/writer. Everything downstream works on interleaved float samples in
 // [-1,1]; the file layer is the only place that knows about PCM bit depths.

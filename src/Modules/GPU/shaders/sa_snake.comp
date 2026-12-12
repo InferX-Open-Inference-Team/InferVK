@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // sdvk - see LICENSE at the repository root. No warranty.
 // MiniMax Music 3 vocoder Snake activation, alpha only (no beta tensor in the checkpoint):
 //   y[c, i] = x[c, i] + sin(x[c, i] * a[c])^2 / (a[c] + 1e-9)

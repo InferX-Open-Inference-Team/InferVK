@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // scores[h][i][j] += bias[h*hstride + i*tk + j]. hstride = 0 means one plane shared by every head
 // (the DiT case); T5 passes tk*tk because its relative-position bias differs per head. The caller

@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // sdvk - see LICENSE at the repository root. No warranty.
 // col2im (gather form) for a transposed 1-D convolution:
 //   out[co, o] = sum_k tmp[(co*K + k), i] with i = (o + pad - k) / stride when divisible.

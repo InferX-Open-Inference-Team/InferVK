@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // MiniMax Music 3 RVQ depth decoder: an intra-frame causal transformer over codebook positions
 // (4 layers, 16 heads x 256, hidden 4096, 7 acoustic codebooks of 1024). For each 25 Hz frame it

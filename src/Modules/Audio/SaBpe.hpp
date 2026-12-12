@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // Qwen2 byte-level BPE, read straight out of the LM GGUF: `tokenizer.ggml.tokens` is the vocab and
 // `tokenizer.ggml.merges` the merge list. Pre-tokenisation follows the Qwen2 regex closely enough

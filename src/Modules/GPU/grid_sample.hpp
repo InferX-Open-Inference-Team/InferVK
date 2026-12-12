@@ -1,6 +1,6 @@
 #pragma once
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // sdvk - see LICENSE at the repository root. No warranty.
 //
 // Differentiable-free grid sampling, matching PyTorch F.grid_sample layout conventions.

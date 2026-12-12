@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // Runner API: one image in, one image out, plus a model handle that survives between jobs.
 // Both entry points are synchronous and own their GPU work; neither parses a command line.

@@ -1,6 +1,6 @@
 #include "Modules/GPU/fused_attn.hpp"
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // SDXL (NoobAI-XL vPred-1.0, Q8_0 GGUF) text-to-image on the ofc Vulkan engine.
 // fp32 activations; Q8_0 weights stay as int8 payload + fp32 scale in VRAM and are

@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // sdvk - see LICENSE at the repository root. No warranty.
 // 3x3 stride2 im2col (NCHW, batch=1): OH=H/2, OW=W/2. Writes one band of output rows,
 // [row0, row0+rows), as col[k*np + p] with np = rows*OW, so the caller can walk a full-resolution

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // infervk-server: a tiny blocking HTTP/1.1 front end over the InferVK core.
 // No third-party dependencies, no TLS, no thread pool. One request is served at a time,
@@ -630,7 +630,7 @@ static void handleInfo(Response& r) {
       << ",\"flare\":" << INFERVK_FLARE
       << ",\"ash\":" << jstr(INFERVK_ASH)
       << ",\"license\":" << jstr(kLicense)
-      << ",\"source\":\"https://github.com/SegmentationFish/InferVk\","
+      << ",\"source\":\"https://github.com/InferX-Open-Inference-Team/InferVK\","
       << "\"device\":"
       << jstr(gModel.deviceName) << ",\"model\":" << jstr(gModel.modelName) << ",\"loaded\":"
       << (gModel.loaded ? "true" : "false") << ",\"modelDir\":" << jstr(gLoaded) << ",\"outDir\":" << jstr(gOutDir)

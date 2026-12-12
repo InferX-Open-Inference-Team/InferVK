@@ -202,7 +202,7 @@ else()
 endif()
 
 set(CPACK_PACKAGE_NAME "InferVK")
-set(CPACK_PACKAGE_VENDOR "SegmentationFish")
+set(CPACK_PACKAGE_VENDOR "InferX Open Inference Team")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "GPU-accelerated SDXL / LLM / audio inference engine")
 set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")

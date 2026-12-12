@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // top-k mixture-of-experts routing: softmax over all experts, keep the k largest, optionally
 // renormalise over the selected set. One workgroup per token row, thread 0 does the scan.

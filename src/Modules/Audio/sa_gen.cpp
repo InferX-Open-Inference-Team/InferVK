@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // Stable Audio / MiniMax Music 3 generation driver: given a condition track, run the flow-matching
 // sampler on the DiT and decode the latent with the vocoder. The autoregressive stage that produces

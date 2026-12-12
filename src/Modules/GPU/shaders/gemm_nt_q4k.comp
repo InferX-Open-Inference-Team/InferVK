@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // sdvk - see LICENSE at the repository root. No warranty.
 // C[M,N] = A[M,K] * B[N,K]^T where B is raw GGML Q4_K (144-byte super-blocks of 256 values).
 // Dequantising inside the tile load keeps the weights at their file size instead of the 2x that

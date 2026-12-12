@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // C[M,N] = A[M,K] * B[N,K]^T ; A fp32 row-major, B = FP8 E4M3 bytes (one per element).
 // Same tiling as gemm_nt_q8_v; the weight tile is decoded through a 256-entry LUT that every

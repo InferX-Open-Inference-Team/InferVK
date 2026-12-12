@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // sdvk - see LICENSE at the repository root. No warranty.
 // Partial rotary embedding (MiniMax Music 3 DiT): GPT-NeoX half-split pairing over the first
 // `rot` dims of every `hd`-wide head, cos/sin tables precomputed on the host as [S, rot/2].

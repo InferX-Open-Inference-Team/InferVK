@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // Host-side DSP for the audio workflow nodes: gain/normalise, fades, silence trim, windowed-sinc
 // resampling, FFT convolution reverb and an STFT spectrogram. Pure CPU, no dependencies, so every

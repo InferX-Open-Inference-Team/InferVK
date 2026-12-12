@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // InferVK - see LICENSE at the repository root. No warranty.
 // Direct3D-V3 latent-free voxel DiT executor (Vulkan). Operates on sparse patch tokens whose
 // positions come from voxelizing a coarse mesh. Implements the official SparseDiT forward:

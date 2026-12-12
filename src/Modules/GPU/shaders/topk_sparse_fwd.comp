@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (C) 2026 SegmentationFish
+// Copyright (C) 2026 InferX Open Inference Team
 // sdvk - see LICENSE at the repository root. No warranty.
 // row-wise top-k selection on probs[rows,g] (g small, k <= g):
 // - sparse[rows,g]: normalized top-k weights placed at their original columns (zeros elsewhere)
