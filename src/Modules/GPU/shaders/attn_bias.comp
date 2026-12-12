@@ -1,0 +1,20 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 SegmentationFish
+// InferVK - see LICENSE at the repository root. No warranty.
+// scores[h][i][j] += bias[h*hstride + i*tk + j]. hstride = 0 means one plane shared by every head
+// (the DiT case); T5 passes tk*tk because its relative-position bias differs per head. The caller
+// folds any padding mask into the bias as -1e30, so no mask buffer is needed.
+layout(local_size_x = 256) in;
+layout(binding = 0) buffer S { float s[]; };
+layout(binding = 1) readonly buffer B { float b[]; };
+layout(push_constant) uniform PC { uint heads; uint tq; uint tk; uint hstride; } pc;
+
+void main(){
+    uint i = gl_GlobalInvocationID.x;
+    uint per = pc.tq * pc.tk;
+    if(i >= per * pc.heads) return;
+    uint h = i / per;
+    uint o = i % per;
+    s[i] += b[h * pc.hstride + o];
+}

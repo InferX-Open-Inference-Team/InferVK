@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 // Vulkan compute engine for ofc training: device, arenas, kernel dispatch.
@@ -160,6 +160,10 @@ public:
 
     Arena& stepArena() { return stepArena_; }
     Arena& scratchArena() { return scratchArena_; }
+    // Persistent arena for long-lived weights that do not belong in the per-step scratch pool.
+    // A driver can cap a single allocation (this RX 580 refuses more than 4 GiB), so weights too
+    // large for one scratch pool are split across this second one. Sized on first use.
+    Arena& weightArena(uint64_t bytes);
     Arena& stagingArena() { return stagingArena_; }
     VkDevice device() const { return dev_; }
     VkPhysicalDevice physDevice() const { return phys_; }
@@ -248,6 +252,7 @@ private:
     Arena stepArena_;
     Arena scratchArena_;  // persistent scratch (indirect args, counts, etc.)
     Arena stagingArena_;  // host-visible upload/readback ring
+    Arena weightArena_;   // long-lived weights, lazily sized
     uint64_t stagingUploadOff_ = 0;
     uint64_t stagingReadbackOff_ = 0;
 

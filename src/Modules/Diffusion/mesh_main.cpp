@@ -6,6 +6,7 @@
 // Accepts either a dense grid or the sparse per-patch SDF that the Direct3D-V3 decoder emits.
 // Pure host-side: no CUDA, no external runtime API.
 #include "DinoV3.hpp"
+#include "Modules/Core/Console.hpp"
 #include "Mesh.hpp"
 #include "SparseDit.hpp"
 #include "ThreeD.hpp"
@@ -281,6 +282,7 @@ static int runSpdit(SpditOpts& o, const std::string& coordsPath, int& res, int& 
 }
 
 int main(int argc, char** argv) {
+    ofc::enableUtf8Console();
     if (argc < 2) { usage(); return 0; }
     std::string sdfPath, sparsePath, coordsPath, sdfOutPath, coordsOutPath, outPath, plyPath, probeDir, synth,
         synthSparse, coarseMesh;

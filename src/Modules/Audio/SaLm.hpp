@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 // MiniMax Music 3 global LM: Qwen3-8B (36 layers, 32/8 GQA, 128 head dim, SwiGLU 12288,

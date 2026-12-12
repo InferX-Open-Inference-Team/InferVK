@@ -1,5 +1,5 @@
 #version 450
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // sdvk - see LICENSE at the repository root. No warranty.
 // 3x3 stride1 pad1 im2col (NCHW, batch=1): col[k*P + p], k = c*9 + ky*3 + kx

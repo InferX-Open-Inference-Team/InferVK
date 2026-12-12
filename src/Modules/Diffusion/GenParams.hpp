@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 // Generation parameters: one struct shared by the CLI, the HTTP bridge and the web UI.
@@ -111,6 +111,11 @@ struct ModelPaths {
     std::string tok1;   // directory holding vocab.json + merges.txt
     std::string tok2;
     std::string taesd;  // optional tiny decoder, .safetensors
+    // ---- joint-attention DiT models (Flux.1 / SD3)
+    std::string dit;      // transformer shard(s); siblings of a "-0000N-of-0000M" set are auto-included
+    std::string t5;       // T5-XXL encoder (safetensors, fp8 or bf16)
+    std::string t5tok;    // spiece.model for the T5 sentencepiece tokenizer
+    std::string clipTok;  // directory with vocab.json + merges.txt for the CLIP-L tokenizer
 };
 
 struct Rect {
@@ -146,6 +151,14 @@ struct GenParams {
     int device = 0;           // Vulkan compute device index (see /api/devices)
     float hires = 1.0f;      // latent upscale factor before VAE decode (1 = off)
     float hiresRefine = 0.0f;  // >0: re-denoise the upscaled latent in tiles at this strength
+
+    // ---- architecture
+    // 0 = auto (UNet: SD1.5 or SDXL), 3 = Flux.1 (joint-attention DiT, rectified flow).
+    int arch = 0;
+    float guidance = 3.5f;   // distilled guidance embedding (Flux dev); ignored by schnell
+    float flowShift = 0.0f;  // sigma shift for the flow schedule, 0 = default 3.0
+    float vaeScale = 0.0f;   // 0 = per-architecture default (Flux AE: 0.3611)
+    float vaeShift = 0.0f;   // 0 = per-architecture default (Flux AE: 0.1159)
 
     // ---- canvas
     uint32_t width = 512;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 // Runner API: one image in, one image out, plus a model handle that survives between jobs.
@@ -60,7 +60,10 @@ struct EvalModel {
 
 bool loadModel(EvalModel& m, const GenParams& p, const ProgressFn& onProgress, std::string& err);
 void unloadModel(EvalModel& m);
-bool ensureDevice(const std::string& spvDir, std::string& err);
+bool ensureDevice(const std::string& spvDir, std::string& err, int device = 0);
+// Rebuild the persistent weight pool (drops every resident weight). The DiT paths size it for
+// CLIP-L / VAE instead of a UNet.
+void resetParamArena(uint64_t bytes);
 
 // Full generate() equivalent: encode, sample, write the latent, optional TAESD preview, decode,
 // write the image. Throws only on programmer error; runtime failures land in RunResult::error.
@@ -84,6 +87,16 @@ bool readPngMetaText(const std::string& path, std::string& text, std::string& er
 // Standalone PNG writer (also used by the CLI's --decode path and by tests).
 bool writePngFile(const std::string& path, const std::vector<float>& rgbChw, uint32_t w, uint32_t h, int compress,
                   const std::string& info);
+
+// Write a finished CHW image ([-1,1]) as PNG/PPM with the optional burned-in watermark. Used by
+// the DiT (Flux/SD3) pipeline so exports match the UNet path.
+bool writeImageOut(const std::string& path, const std::vector<float>& img, uint32_t w, uint32_t h, int compress,
+                   const std::string& info, const std::string& wmModel, bool watermark, const GenParams& p);
+
+// Generic AutoencoderKL decode: 4-channel (SD1.5/SDXL) or 16-channel (Flux/SD3). `shift` is the
+// Flux VAE offset (x = latents / scale + shift). Loads p.models.vae and returns CHW RGB in [-1,1].
+std::vector<float> vaeDecodeLatent(const GenParams& p, const std::vector<float>& lat, uint32_t H, uint32_t W,
+                                   uint32_t latCh, float scale, float shift);
 
 // Device diagnostics for the CLI: Vulkan device/heap report plus canvas suggestions; with
 // bench=true it also measures upload/download bandwidth and Q8/fp32 GEMM throughput.

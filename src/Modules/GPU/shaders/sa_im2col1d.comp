@@ -1,5 +1,5 @@
 #version 450
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // sdvk - see LICENSE at the repository root. No warranty.
 // im2col for 1-D convolution: col[(c*K + k), o] = x[c, o*stride + k - pad]

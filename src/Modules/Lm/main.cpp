@@ -1,10 +1,11 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 // infervk-lm: language-model inference on the InferVK Vulkan engine (causal decoders today).
 #include "LmModel.hpp"
 #include "LmSampler.hpp"
 
+#include "Modules/Core/Console.hpp"
 #include "Modules/Model/Gguf.hpp"
 
 #include <chrono>
@@ -65,6 +66,7 @@ std::string defaultSpv(const std::string& given) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    ofc::enableUtf8Console();
     std::string model, prompt, spv, system;
     int nGen = 128, ctx = 2048, chunk = 16, vramMb = -1;
     float temp = 0.8f, topP = 0.95f, repeatPenalty = 1.0f;

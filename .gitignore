@@ -48,3 +48,8 @@ input/
 # local scratch
 tools/tmp/
 tools/__pycache__/
+
+# local scratch (notebook experiments, build trees, portolio drafts)
+.tmp-nb/
+build-roc/
+portfolio/

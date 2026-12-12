@@ -1,8 +1,11 @@
 #version 450
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // sdvk - see LICENSE at the repository root. No warranty.
-// nearest 2x upsample, NCHW (batch=1)
+// nearest 2x upsample, NCHW. diffusers Upsample2D is nn.Upsample(scale_factor=2,
+// mode="nearest") followed by the 3x3 conv, for both the UNet and the VAE decoder.
+// Bilinear here is NOT equivalent: it shifts every upsampled sample by half a pixel and
+// leaves a 2-px phase ripple that the following conv turns into visible banding.
 layout(local_size_x = 256) in;
 layout(binding = 0) readonly buffer IN { float inx[]; };
 layout(binding = 1) writeonly buffer OUT { float outv[]; };
@@ -16,5 +19,5 @@ void main(){
     uint r = i - c * (W2 * H2);
     uint oh = r / W2;
     uint ow = r - oh * W2;
-    outv[i] = inx[(c * pc.H + oh / 2u) * pc.W + ow / 2u];
+    outv[i] = inx[(c * pc.H + (oh >> 1)) * pc.W + (ow >> 1)];
 }

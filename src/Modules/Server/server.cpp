@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 // infervk-server: a tiny blocking HTTP/1.1 front end over the InferVK core.
@@ -15,10 +15,12 @@
 //   GET  /api/job?id=      job status
 //   POST /api/cancel       cancel the running job at the next step boundary
 #include "Modules/Audio/Dsp.hpp"
+#include "Modules/Core/Console.hpp"
 #include "Modules/Audio/Wav.hpp"
 #include "Modules/Diffusion/Eval.hpp"
 #include "Modules/Diffusion/ModelSet.hpp"
 #include "Modules/GPU/vk_engine.hpp"
+#include "infervk_product.h"
 
 #include <algorithm>
 #include <atomic>
@@ -53,8 +55,8 @@
 namespace fs = std::filesystem;
 using namespace ofc::sdxl;
 
-static const char* kVersion = "0.4.0";
-static const char* kLicense = "GPL-3.0-only";
+// Identity comes from infervk_product.h (cmake/Product.cmake, VERSIONING.md §9).
+static const char* kLicense = "AGPL-3.0-only";
 
 #ifdef _WIN32
 using Sock = SOCKET;
@@ -616,8 +618,20 @@ static void runJob(const std::shared_ptr<Job>& job, GenParams p) {
 
 static void handleInfo(Response& r) {
     std::ostringstream o;
-    o << "{\"ok\":true,\"name\":\"InferVK\",\"version\":" << jstr(kVersion) << ",\"license\":" << jstr(kLicense)
-      << ",\"device\":"
+    o << "{\"ok\":true,\"name\":\"" INFERVK_PRODUCT_NAME "\""
+      << ",\"version\":" << jstr(INFERVK_VERSION_DIAL)
+      << ",\"versionFull\":" << jstr(INFERVK_VERSION)
+      << ",\"line\":" << jstr(INFERVK_PRODUCT_LINE)
+      << ",\"dial\":" << jstr(INFERVK_VERSION_DIAL)
+      << ",\"mirror\":" << jstr(INFERVK_VERSION_MIRROR)
+      << ",\"rev\":" << INFERVK_VERSION_REV
+      << ",\"generation\":" << jstr(INFERVK_GENERATION)
+      << ",\"stage\":" << jstr(INFERVK_STAGE)
+      << ",\"flare\":" << INFERVK_FLARE
+      << ",\"ash\":" << jstr(INFERVK_ASH)
+      << ",\"license\":" << jstr(kLicense)
+      << ",\"source\":\"https://github.com/SegmentationFish/InferVk\","
+      << "\"device\":"
       << jstr(gModel.deviceName) << ",\"model\":" << jstr(gModel.modelName) << ",\"loaded\":"
       << (gModel.loaded ? "true" : "false") << ",\"modelDir\":" << jstr(gLoaded) << ",\"outDir\":" << jstr(gOutDir)
       << ",\"inputDir\":" << jstr(gInputDir)
@@ -1334,6 +1348,7 @@ static std::vector<std::string> localIPv4s() {
 }
 
 int main(int argc, char** argv) {
+    ofc::enableUtf8Console();
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int port = 7500;
     std::string spv = "shaders";
@@ -1361,7 +1376,7 @@ int main(int argc, char** argv) {
         } else if (a == "--out-dir") {
             gOutDir = next();
         } else if (a == "--version") {
-            std::printf("infervk-server %s\nlicense: %s\n", kVersion, kLicense);
+            std::printf("%s\nlicense: %s\n", INFERVK_VERSION, kLicense);
             return 0;
         } else if (a == "--help" || a == "-h") {
             std::printf(
@@ -1385,7 +1400,7 @@ int main(int argc, char** argv) {
                 "  POST /api/cancel      ?id=<job> stop at the next sampler step\n"
                 "  GET  /api/image       ?path=<file.png> fetch a generated image\n\n"
                 "license: %s (free software, no warranty)\n",
-                kVersion, kLicense);
+                INFERVK_VERSION_DIAL, kLicense);
             return 0;
         } else {
             std::printf("unknown option: %s\n", a.c_str());
@@ -1454,9 +1469,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (host == "127.0.0.1") {
-        std::printf("infervk-server %s listening on http://127.0.0.1:%d\n", kVersion, port);
+        std::printf("infervk-server %s listening on http://127.0.0.1:%d\n", INFERVK_VERSION_DIAL, port);
     } else {
-        std::printf("infervk-server %s listening on %s:%d (LAN)\n", kVersion, host.c_str(), port);
+        std::printf("infervk-server %s listening on %s:%d (LAN)\n", INFERVK_VERSION_DIAL, host.c_str(), port);
         for (const auto& ip : localIPv4s()) std::printf("  http://%s:%d/\n", ip.c_str(), port);
         std::printf("  note: the HTTP API has no authentication; use a trusted network only.\n");
         std::printf("  if the phone still cannot connect, allow TCP %d through the firewall.\n", port);

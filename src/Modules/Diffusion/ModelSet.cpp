@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 #include "ModelSet.hpp"
@@ -39,7 +39,7 @@ std::string shortName(const std::string& path) {
     return s;
 }
 
-enum : int { kUnknown = 0, kUnet = 1, kClipL = 2, kClipG = 3, kVae = 4, kFull = 5, kTaesd = 6 };
+enum : int { kUnknown = 0, kUnet = 1, kClipL = 2, kClipG = 3, kVae = 4, kFull = 5, kTaesd = 6, kDit = 7, kT5 = 8 };
 
 // Header-based classification. Works for diffusers component files, full checkpoints and
 // taesd; the name is only a tie breaker (a full checkpoint also contains UNet keys).
@@ -49,12 +49,18 @@ static int classifyFile(const std::string& path, const std::string& leaf) {
     if (endsWith(l, ".gguf")) return kUnet;
     Safetensors st;
     if (!st.open(path)) return kUnknown;
-    bool teL = false, teG = false, unet = false, vae = false, full = false;
+    bool teL = false, teG = false, unet = false, vae = false, full = false, dit = false, t5 = false;
     for (auto& t : st.tensors()) {
         const std::string& n = t.name;
         if (n.rfind("model.diffusion_model.", 0) == 0) full = true;
         if (n.rfind("first_stage_model.", 0) == 0) full = full || n.find("decoder.") != std::string::npos;
         if (n.rfind("cond_stage_model.", 0) == 0) full = true;
+        // joint-attention DiT: Flux (double_blocks/single_blocks) or SD3 (joint_blocks)
+        if (n.rfind("double_blocks.", 0) == 0 || n.rfind("single_blocks.", 0) == 0 ||
+            n.rfind("joint_blocks.", 0) == 0 || n == "img_in.weight" || n == "final_layer.linear.weight")
+            dit = true;
+        // T5 encoder: encoder.block.N.layer.M.* plus the shared embedding
+        if (n.rfind("encoder.block.", 0) == 0 || n == "shared.weight") t5 = true;
         if (n.rfind("input_blocks.", 0) == 0 || n.rfind("middle_block.", 0) == 0 ||
             n.rfind("output_blocks.", 0) == 0 || n.rfind("unet.", 0) == 0 || n.rfind("down_blocks.", 0) == 0)
             unet = true;
@@ -82,6 +88,8 @@ static int classifyFile(const std::string& path, const std::string& leaf) {
         if (n.rfind("text_encoder_2.", 0) == 0 || n.rfind("conditioner.embedders.1.", 0) == 0) teG = true;
     }
     if (full) return kFull;
+    if (dit) return kDit;
+    if (t5 && !unet && !vae) return kT5;
     if (unet && !vae) return kUnet;
     if (vae && !unet && !teL) return kVae;
     if (teG) return kClipG;
@@ -103,6 +111,10 @@ static const char* clsName(int c) {
             return "full checkpoint";
         case kTaesd:
             return "TAESD";
+        case kDit:
+            return "DiT (Flux/SD3)";
+        case kT5:
+            return "T5 encoder";
     }
     return "unrecognized file";
 }
@@ -212,6 +224,81 @@ bool resolveModels(GenParams& p, ModelSet& out, std::string& err) {
     // export ("unet_fp16.safetensors", "vae.safetensors") resolves exactly like a
     // diffusers tree ("unet/model.safetensors", "vae/diffusion_pytorch_model.safetensors").
     std::vector<Found> found = scan(dir, out.warn);
+
+    // ---- joint-attention DiT (Flux.1): transformer + T5-XXL + CLIP-L + 16-channel AE, and none
+    // of the UNet/CLIP-G machinery below applies. Triggered by --arch flux or by finding a DiT
+    // when the folder holds no UNet at all (so an SDXL folder with a stray DiT is unaffected).
+    bool wantDit = p.arch == 3;
+    if (!wantDit && m.dit.empty()) {
+        bool anyDit = false, anyUnet = false;
+        for (auto& f : found) {
+            if (f.cls == kDit) anyDit = true;
+            if (f.cls == kUnet || f.cls == kFull) anyUnet = true;
+        }
+        wantDit = anyDit && !anyUnet;
+    }
+    if (wantDit) {
+        p.arch = 3;
+        auto pick = [&](std::string& dst, int cls) {
+            if (!dst.empty()) return;
+            for (auto& f : found)
+                if (f.cls == cls) {
+                    dst = f.path;
+                    return;
+                }
+        };
+        pick(m.dit, kDit);
+        pick(m.t5, kT5);
+        pick(m.te1, kClipL);
+        pick(m.vae, kVae);
+        if (!dir.empty()) {
+            std::error_code ec;
+            if (m.t5tok.empty()) {
+                for (const char* rel : {"spiece.model", "t5/tokenizer/spiece.model", "tokenizer/spiece.model"}) {
+                    std::string q = join(dir, rel);
+                    if (fs::is_regular_file(q, ec)) {
+                        m.t5tok = q;
+                        break;
+                    }
+                }
+            }
+            if (m.clipTok.empty()) {
+                for (const char* rel : {"tokenizer", "tokenizers/tokenizer", "text_encoder/tokenizer"}) {
+                    std::string q = join(dir, rel);
+                    if (fs::is_regular_file(join(q, "vocab.json"))) {
+                        m.clipTok = q;
+                        break;
+                    }
+                }
+            }
+        }
+        if (m.dit.empty()) {
+            err = "no DiT transformer found; pass --dit <flux-shard.safetensors>";
+            return false;
+        }
+        if (m.t5.empty()) {
+            err = "no T5-XXL encoder found; pass --t5 <t5xxl.safetensors>";
+            return false;
+        }
+        if (m.te1.empty()) {
+            err = "no CLIP-L text encoder found; pass --te1 <clip_l.safetensors>";
+            return false;
+        }
+        if (m.vae.empty()) {
+            err = "no 16-channel autoencoder found; pass --vae <ae.safetensors>";
+            return false;
+        }
+        if (m.t5tok.empty()) {
+            err = "no T5 tokenizer (spiece.model); pass --t5-tok <spiece.model>";
+            return false;
+        }
+        if (m.clipTok.empty()) {
+            err = "no CLIP-L tokenizer (vocab.json + merges.txt); pass --clip-tok <folder>";
+            return false;
+        }
+        out.unetName = shortName(m.dit);
+        return true;
+    }
 
     // diffusers layout first: it is the canonical one and needs no guessing
     fromDir(m.unet, dir, {"unet/model.safetensors", "unet/diffusion_pytorch_model.safetensors"});

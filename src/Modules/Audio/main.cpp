@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 // infervk-audio: Stable Audio Open Small (text -> 44.1 kHz stereo) on the InferVK engine.
@@ -7,6 +7,7 @@
 #include "SaLm.hpp"
 #include "SaDepth.hpp"
 #include "SaBpe.hpp"
+#include "Modules/Core/Console.hpp"
 #include "Modules/Model/Gguf.hpp"
 #include "Modules/Model/Gguf.hpp"
 #include "Modules/GPU/gpu_ops.hpp"
@@ -50,6 +51,7 @@ static void usage() {
 }
 
 int main(int argc, char** argv) {
+    ofc::enableUtf8Console();
     SaParams p;
     std::string t5check;
     std::string vaeDecode, vaePath, ditPath, ditCheck;

@@ -1,5 +1,5 @@
 #include "Modules/GPU/fused_attn.hpp"
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 // SDXL (NoobAI-XL vPred-1.0, Q8_0 GGUF) text-to-image on the ofc Vulkan engine.
@@ -18,6 +18,8 @@
 #include "GenParams.hpp"
 #include "ModelSet.hpp"
 #include "Eval.hpp"
+#include "ClipTokenizer.hpp"
+#include "Mmdit.hpp"
 #include "Watermark.hpp"
 
 using ofc::sdxl::EvalModel;
@@ -49,6 +51,11 @@ using ofc::sdxl::GenParams;
 using ofc::sdxl::ModelPaths;
 using ofc::sdxl::ModelSet;
 using ofc::sdxl::SamplerKind;
+using ofc::sdxl::TokSet;
+using ofc::sdxl::buildByteMap;
+using ofc::sdxl::clipTokenize;
+using ofc::sdxl::loadMerges;
+using ofc::sdxl::loadVocab;
 
 // ================================================================ globals
 
@@ -60,7 +67,12 @@ struct ModelFile {
     Safetensors st;
 };
 static ModelFile gUNet, gTe1, gTe2, gVae;
-static int gArch = 2;  // 1 = SD1.5 (LDM UNet, single CLIP-L), 2 = SDXL
+static int gArch = 2;  // 1 = SD1.5 (LDM UNet, single CLIP-L), 2 = SDXL, 3 = Flux, 4 = SD3
+// VAE latent geometry: 4 channels for SD1.5/SDXL, 16 for Flux/SD3. The Flux AutoencoderKL also
+// applies a shift on top of the scaling factor (diffusers: latents / scale + shift).
+static uint32_t gVaeLatCh = 4;
+static float gVaeScale = 0.13025f;
+static float gVaeShift = 0.0f;
 static std::string gDeviceName;
 
 static std::vector<std::pair<std::string, Safetensors*>> gSTs;  // (prefix, file) for dim lookup
@@ -1297,6 +1309,18 @@ static void loadVaeWeights(const GenParams& p) {
         }
         bool ldm = containsPrefix(gVae.st, "first_stage_model.decoder.mid.block_1.");
         loadSafetensors(gVae.st, "first_stage_model.", "", Part::Vae, "vae (checkpoint)", false, ldm, upBlocks);
+    } else if (containsPrefix(gVae.st, "decoder.mid.block_1.")) {
+        // A bare LDM AutoencoderKL (the Flux/SD3 `ae.safetensors`): decoder./encoder. with
+        // mid.block_N and up.N naming, 16 latent channels, no first_stage_model wrapper.
+        int upBlocks = 4;
+        for (auto& t : gVae.st.tensors()) {
+            size_t q0 = t.name.find("decoder.up.");
+            if (q0 != 0) continue;
+            size_t q = t.name.find('.', q0 + 11);
+            if (q != std::string::npos)
+                upBlocks = std::max(upBlocks, std::atoi(t.name.substr(q0 + 11, q - q0 - 11).c_str()) + 1);
+        }
+        loadSafetensors(gVae.st, "", "", Part::Vae, "vae (ldm)", false, true, upBlocks);
     } else {
         loadSafetensors(gVae.st, "vae.", "", Part::Vae, "vae");
     }
@@ -1817,308 +1841,6 @@ static BufRef crossAttention(const BufRef& xq, const BufRef& xkv, const std::str
 }
 
 
-// ================================================================ CLIP BPE tokenizer
-
-struct TokSet {
-    std::map<std::string, int> vocab;
-    std::map<std::pair<std::string, std::string>, int> merges;
-    std::unordered_map<uint32_t, uint8_t> charByte;
-};
-
-static void utf8Append(std::string& s, uint32_t cp) {
-    if (cp < 0x80) s.push_back((char)cp);
-    else if (cp < 0x800) {
-        s.push_back((char)(0xC0 | (cp >> 6)));
-        s.push_back((char)(0x80 | (cp & 0x3F)));
-    } else if (cp < 0x10000) {
-        s.push_back((char)(0xE0 | (cp >> 12)));
-        s.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-        s.push_back((char)(0x80 | (cp & 0x3F)));
-    } else {
-        s.push_back((char)(0xF0 | (cp >> 18)));
-        s.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
-        s.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-        s.push_back((char)(0x80 | (cp & 0x3F)));
-    }
-}
-
-static std::vector<uint32_t> utf8Decode(const std::string& s, size_t& i) {
-    std::vector<uint32_t> out;
-    while (i < s.size()) {
-        unsigned char c = (unsigned char)s[i];
-        uint32_t cp;
-        size_t n;
-        if (c < 0x80) {
-            cp = c;
-            n = 1;
-        } else if ((c >> 5) == 0x6) {
-            cp = c & 0x1F;
-            n = 2;
-        } else if ((c >> 4) == 0xE) {
-            cp = c & 0x0F;
-            n = 3;
-        } else {
-            cp = c & 0x07;
-            n = 4;
-        }
-        if (i + n > s.size()) break;
-        for (size_t k = 1; k < n; k++) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3F);
-        out.push_back(cp);
-        i += n;
-    }
-    return out;
-}
-
-static void buildByteMap(TokSet& ts) {
-    std::vector<int> bs, cs;
-    for (int b = '!'; b <= '~'; b++) bs.push_back(b);
-    for (int b = 0xA1; b <= 0xAC; b++) bs.push_back(b);
-    for (int b = 0xAE; b <= 0xFF; b++) bs.push_back(b);
-    cs = bs;
-    int n = 0;
-    for (int b = 0; b < 256; b++) {
-        if (std::find(bs.begin(), bs.end(), b) == bs.end()) {
-            bs.push_back(b);
-            cs.push_back(256 + n);
-            n++;
-        }
-    }
-    for (size_t i = 0; i < bs.size(); i++) ts.charByte[(uint32_t)cs[i]] = (uint8_t)bs[i];
-}
-
-static std::string decodeToken(const TokSet& ts, const std::string& enc) {
-    std::string raw;
-    size_t i = 0;
-    auto cps = utf8Decode(enc, i);
-    for (uint32_t cp : cps) {
-        auto it = ts.charByte.find(cp);
-        if (it == ts.charByte.end()) continue;
-        raw.push_back((char)it->second);
-    }
-    return raw;
-}
-
-static void loadVocab(TokSet& ts, const std::string& path) {
-    std::ifstream f(path);
-    if (!f) {
-        std::printf("FAIL: cannot open %s\n", path.c_str());
-        std::exit(1);
-    }
-    std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    size_t i = 0;
-    auto ws = [&]() {
-        while (i < s.size() && std::isspace((unsigned char)s[i])) i++;
-    };
-    auto readStr = [&]() {
-        std::string out;
-        if (i >= s.size() || s[i] != '"') {
-            std::printf("vocab: bad json\n");
-            std::exit(1);
-        }
-        i++;
-        while (i < s.size() && s[i] != '"') {
-            if (s[i] == '\\' && i + 1 < s.size()) {
-                char c = s[i + 1];
-                if (c == 'n') {
-                    out.push_back('\n');
-                    i += 2;
-                } else if (c == 't') {
-                    out.push_back('\t');
-                    i += 2;
-                } else if (c == 'r') {
-                    out.push_back('\r');
-                    i += 2;
-                } else if (c == 'u' && i + 5 < s.size()) {
-                    uint32_t cp = (uint32_t)std::stoul(s.substr(i + 2, 4), nullptr, 16);
-                    i += 6;
-                    if (cp >= 0xD800 && cp <= 0xDBFF && i + 5 < s.size() && s[i] == '\\' && s[i + 1] == 'u') {
-                        uint32_t lo = (uint32_t)std::stoul(s.substr(i + 2, 4), nullptr, 16);
-                        i += 6;
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                    }
-                    utf8Append(out, cp);
-                } else {
-                    out.push_back(c);
-                    i += 2;
-                }
-            } else out.push_back(s[i++]);
-        }
-        i++;
-        return out;
-    };
-    ws();
-    if (i >= s.size() || s[i] != '{') {
-        std::printf("vocab: expected object\n");
-        std::exit(1);
-    }
-    i++;
-    while (i < s.size()) {
-        ws();
-        if (s[i] == '}') break;
-        if (s[i] == ',') {
-            i++;
-            continue;
-        }
-        std::string key = readStr();
-        ws();
-        if (i < s.size() && s[i] == ':') i++;
-        ws();
-        char* endp = nullptr;
-        long id = std::strtol(s.c_str() + i, &endp, 10);
-        i = (size_t)(endp - s.c_str());
-        ts.vocab[decodeToken(ts, key)] = (int)id;
-    }
-}
-
-static void loadMerges(TokSet& ts, const std::string& path) {
-    std::ifstream f(path);
-    if (!f) {
-        std::printf("FAIL: cannot open %s\n", path.c_str());
-        std::exit(1);
-    }
-    std::string line;
-    int rank = 0;
-    while (std::getline(f, line)) {
-        if (line.empty() || line[0] == '#') continue;
-        size_t sp = line.find(' ');
-        if (sp == std::string::npos) continue;
-        std::string a = decodeToken(ts, line.substr(0, sp));
-        std::string b = decodeToken(ts, line.substr(sp + 1));
-        ts.merges[{a, b}] = rank++;
-    }
-}
-
-static std::vector<int> bpeWord(const TokSet& ts, const std::string& word) {
-    if (word.empty()) return {};
-    std::vector<std::string> syms;
-    for (unsigned char c : word) syms.push_back(std::string(1, (char)c));
-    syms.back() += "</w>";  // CLIP bpe(): word = tuple(token[:-1]) + (token[-1] + "</w>",)
-    while (syms.size() > 1) {
-        int bestRank = INT32_MAX;
-        size_t bestAt = 0;
-        for (size_t i = 0; i + 1 < syms.size(); i++) {
-            auto it = ts.merges.find({syms[i], syms[i + 1]});
-            if (it != ts.merges.end() && it->second < bestRank) {
-                bestRank = it->second;
-                bestAt = i;
-            }
-        }
-        if (bestRank == INT32_MAX) break;
-        syms[bestAt] += syms[bestAt + 1];
-        syms.erase(syms.begin() + bestAt + 1);
-    }
-    std::vector<int> ids;
-    for (auto& s : syms) {
-        auto it = ts.vocab.find(s);
-        if (it != ts.vocab.end()) ids.push_back(it->second);
-    }
-    return ids;
-}
-
-static uint32_t utf8One(const std::string& s, size_t& i) {
-    unsigned char c = (unsigned char)s[i];
-    if (c < 0x80) {
-        i++;
-        return c;
-    }
-    uint32_t cp;
-    size_t n;
-    if ((c >> 5) == 0x6) {
-        cp = c & 0x1F;
-        n = 2;
-    } else if ((c >> 4) == 0xE) {
-        cp = c & 0x0F;
-        n = 3;
-    } else {
-        cp = c & 0x07;
-        n = 4;
-    }
-    if (i + n > s.size()) {
-        i++;
-        return 0;
-    }
-    for (size_t k = 1; k < n; k++) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3F);
-    i += n;
-    return cp;
-}
-
-static std::vector<std::string> preTokenize(const std::string& text) {
-    // CLIP pattern: 's|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+  (case-insensitive)
-    std::string low;
-    for (char c : text) low.push_back((char)std::tolower((unsigned char)c));
-    std::vector<std::string> words;
-    static const char* sufs[] = {"s", "t", "re", "ve", "m", "ll", "d"};
-    size_t i = 0;
-    while (i < low.size()) {
-        unsigned char c = (unsigned char)low[i];
-        if (std::isspace(c)) {
-            i++;
-            continue;
-        }
-        if (c == '\'' && i + 1 < low.size()) {
-            bool matched = false;
-            for (const char* suf : sufs) {
-                size_t sl = std::strlen(suf);
-                if (low.compare(i + 1, sl, suf) == 0) {
-                    words.push_back("'" + std::string(suf));
-                    i += 1 + sl;
-                    matched = true;
-                    break;
-                }
-            }
-            if (matched) continue;
-        }
-        if (c < 0x80 && std::isalpha(c)) {
-            std::string w;
-            while (i < low.size() && std::isalpha((unsigned char)low[i])) {
-                w.push_back(low[i]);
-                i++;
-            }
-            words.push_back(w);
-            continue;
-        }
-        if (c < 0x80 && std::isdigit(c)) {
-            std::string w;
-            while (i < low.size() && std::isdigit((unsigned char)low[i])) {
-                w.push_back(low[i]);
-                i++;
-            }
-            words.push_back(w);
-            continue;
-        }
-        if (c < 0x80) {
-            std::string w;
-            while (i < low.size()) {
-                unsigned char d = (unsigned char)low[i];
-                if (d >= 0x80 || std::isalnum(d) || std::isspace(d)) break;
-                w.push_back((char)d);
-                i++;
-            }
-            words.push_back(w);
-            continue;
-        }
-        // non-ASCII: per character (keeps CJK prompts usable)
-        uint32_t cp = utf8One(low, i);
-        std::string one;
-        utf8Append(one, cp);
-        words.push_back(one);
-    }
-    return words;
-}
-
-static std::vector<int> clipTokenize(const TokSet& ts, const std::string& text) {
-    std::vector<int> ids;
-    ids.push_back(49406);
-    for (auto& w : preTokenize(text)) {
-        auto t = bpeWord(ts, w);
-        for (int id : t) ids.push_back(id);
-        if (ids.size() >= 76) break;
-    }
-    if (ids.size() > 75) ids.resize(75);
-    ids.push_back(49407);
-    while (ids.size() < 77) ids.push_back(49407);
-    return ids;
-}
 
 // ================================================================ CLIP text encoder
 
@@ -2578,6 +2300,7 @@ static BufRef buildTemb(const BufRef& pool, const BufRef& addTime1536, const Buf
 
 // A crop-and-scale on load lets an img2img request seed the sampler without a separate encoder.
 static BufRef vaeAttn(const BufRef& x, const std::string& p, uint32_t C, uint32_t H, uint32_t Wd) {
+    if (std::getenv("OFC_VAE_NO_ATTN")) return x;
     BufRef h = gn(x, p + ".group_norm", C, H * Wd, 32, 1e-6f);
     // The conv chain is channel-major ([C, P]) but QKV projections and attnCore work on
     // token-major ([P, C]) rows; feeding the conv layout straight into linear() scrambles
@@ -2651,7 +2374,7 @@ static BufRef vaeUpConv(const BufRef& x, const std::string& p, uint32_t C, uint3
 // still in the x0 scale) into CHW RGB in [-1,1].
 static std::vector<float> vaeDecodeChain(const GenParams& p, const std::vector<float>& lat, uint32_t H,
                                          uint32_t Wd) {
-    uint64_t latFloats = (uint64_t)4 * H * Wd;
+    uint64_t latFloats = (uint64_t)gVaeLatCh * H * Wd;
     // weights are already resident: vaeDecode() loads them once for the full and the tiled paths
     // vaeResnet slots rewind after each block, so the step arena holds one live resnet chain,
     // not the sum of all activations; cap the estimate so 96^2 stays under the 6 GiB ceiling
@@ -2665,7 +2388,9 @@ static std::vector<float> vaeDecodeChain(const GenParams& p, const std::vector<f
     // exactly the cards that need it, since the auto estimate always won.
     uint64_t vStepMB = p.vStepMb ? p.vStepMb : autoVStep;
     G.eng.initArenas(vStepMB << 20, 220ull << 20);
-    gResizeScratch(220ull << 20);
+    uint64_t vaeScratchMB = 220;
+    if (const char* e = std::getenv("OFC_VAE_SCRATCH_MB")) vaeScratchMB = std::max<uint64_t>(64, std::atoi(e));
+    gResizeScratch(vaeScratchMB << 20);
     gCol = G.scratchArena.alloc(kColFloats * 4);
     gSCap = 0;
     if (const char* env = std::getenv("OFC_ARENA_PLAN")) {
@@ -2685,8 +2410,9 @@ static std::vector<float> vaeDecodeChain(const GenParams& p, const std::vector<f
 
     G.eng.beginStep();
     std::vector<float> latScaled(latFloats);
-    const float vaeScale = (gArch == 1) ? 0.18215f : 0.13025f;  // SD1.5 VAE scaling factor
-    for (uint64_t k = 0; k < latFloats; k++) latScaled[k] = lat[k] / vaeScale;
+    // SD1.5/SDXL: latents are already in sampler space and only need the scaling factor undone.
+    // Flux/SD3 AutoencoderKL adds a shift: x = lat / scale + shift.
+    for (uint64_t k = 0; k < latFloats; k++) latScaled[k] = lat[k] / gVaeScale + gVaeShift;
     BufRef x = allocN(latFloats);
     auto snap = [&](const char* tag) {
         if (!vaeTrace) return;
@@ -2696,8 +2422,11 @@ static std::vector<float> vaeDecodeChain(const GenParams& p, const std::vector<f
     };
     G.eng.uploadNow(x, latScaled.data(), latScaled.size() * 4);
 
-    x = conv1(x, "post_quant_conv", 4, 4, H * Wd);
-    snap("postq");
+    // The Flux/SD3 16-channel AutoencoderKL has no post_quant_conv; SD1.5/SDXL always carry one.
+    if (hasW("post_quant_conv.weight")) {
+        x = conv1(x, "post_quant_conv", gVaeLatCh, gVaeLatCh, H * Wd);
+        snap("postq");
+    }
     // The decode chain is a straight line: each stage's result dies the moment the next stage
     // returns, but every allocator moves the cursor up one tensor. Rewinding the tail past the
     // live tensor caps the peak at two stages instead of the sum of all of them (1954 MB at
@@ -2708,7 +2437,7 @@ static std::vector<float> vaeDecodeChain(const GenParams& p, const std::vector<f
         if (x.offset != 0) G.eng.compactStepArena(0, x.offset, x.size);
         x.offset = 0;
     };
-    x = conv3Raw(x, "decoder.conv_in.weight", 4, 512, H, Wd);
+    x = conv3Raw(x, "decoder.conv_in.weight", gVaeLatCh, 512, H, Wd);
     snap("conv_in");
     compact();
     x = vaeResnet(x, "decoder.mid_block.resnets.0", 512, 512, H, Wd, false);
@@ -2795,8 +2524,8 @@ static std::vector<float> vaeDecodeTiled(const GenParams& p, const std::vector<f
             uint32_t xx = (Wd > tile) ? std::min(x0, Wd - tile) : 0u;
             uint32_t x1 = std::min(Wd, xx + tile);
             uint32_t th = y1 - yy, tw = x1 - xx, th8 = th * 8, tw8 = tw * 8;
-            std::vector<float> sub((size_t)4 * th * tw);
-            for (uint32_t c = 0; c < 4; c++)
+            std::vector<float> sub((size_t)gVaeLatCh * th * tw);
+            for (uint32_t c = 0; c < gVaeLatCh; c++)
                 for (uint32_t y = 0; y < th; y++)
                     std::memcpy(&sub[((size_t)c * th + y) * tw], &lat[((size_t)c * H + yy + y) * Wd + xx], tw * 4);
             std::vector<float> img = vaeDecodeChain(p, sub, th, tw);
@@ -2923,6 +2652,17 @@ static void prepareVaeArena(const GenParams& p) {
 
 static std::vector<float> vaeDecode(const GenParams& p, const std::vector<float>& lat, uint32_t H, uint32_t Wd) {
     prepareVaeArena(p);
+    // Latent geometry per architecture. Flux/SD3 AutoencoderKL is 16-channel with a shift term;
+    // the caller may override it through the exported vaeDecodeLatent() wrapper.
+    if (gArch == 1) {
+        gVaeLatCh = 4;
+        gVaeScale = 0.18215f;
+        gVaeShift = 0.0f;
+    } else if (gArch == 2) {
+        gVaeLatCh = 4;
+        gVaeScale = 0.13025f;
+        gVaeShift = 0.0f;
+    }
     // Auto: a full 768² decode is 2.4x faster than the 48-px tiling (3.8 s vs 9.3 s) and needs
     // ~3.0 GB of step arena, which fits once the UNet is gone. Keep the tiled path above 896²
     // because a 1024² pass approaches 5.4 GB in one allocation and this driver can kill the
@@ -3330,7 +3070,7 @@ static bool writeImageFile(const std::string& path, const std::vector<float>& im
 // ================================================================ latent IO
 
 static bool readLatent(const std::string& path, std::vector<float>& lat, uint32_t& h, uint32_t& w, std::string& err,
-                       std::string* modelOut = nullptr) {
+                       std::string* modelOut = nullptr, uint32_t* channelsOut = nullptr) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) {
         err = "cannot open " + path;
@@ -3339,8 +3079,9 @@ static bool readLatent(const std::string& path, std::vector<float>& lat, uint32_
     char magic[4] = {0};
     uint32_t d[3] = {0, 0, 0};
     bool ok = std::fread(magic, 1, 4, f) == 4 && std::fread(d, 4, 3, f) == 3 && !std::memcmp(magic, "OFCL", 4) &&
-              d[0] == 4 && d[1] > 0 && d[2] > 0;
+              (d[0] == 4 || d[0] == 16) && d[1] > 0 && d[2] > 0;
     if (ok) {
+        if (channelsOut) *channelsOut = d[0];
         lat.resize((size_t)d[0] * d[1] * d[2]);
         ok = std::fread(lat.data(), 4, lat.size(), f) == lat.size();
     }
@@ -3536,7 +3277,7 @@ void unloadModel(EvalModel& m) {
     m.impl = nullptr;
 }
 
-bool ensureDevice(const std::string& spvDir, std::string& err, int device = 0) {
+bool ensureDevice(const std::string& spvDir, std::string& err, int device) {
     try {
         if (G.eng.alive()) return true;
         G.eng.setDeviceIndex(device < 0 ? 0 : device);
@@ -3554,6 +3295,8 @@ bool ensureDevice(const std::string& spvDir, std::string& err, int device = 0) {
 }
 
 // ================================================================ model load
+
+void resetParamArena(uint64_t bytes) { ensureParamArena(bytes, false, true); }
 
 // 6400 MB used to be unconditional, which cannot fit an 8 GB card once the desktop holds its
 // share. Size the arena from the file instead: a Q8_0 GGUF lands near its byte size, a
@@ -4784,6 +4527,10 @@ RunResult run(EvalModel& m, const GenParams& in, const ProgressFn& onProgress) {
             std::string err;
             if (!ofc::sdxl::resolveModels(p, set, err)) throw std::runtime_error(err);
         }
+        // Joint-attention DiT (Flux.1): a different executor, conditioner set and sampler.
+        if (p.arch == 3)
+            return ofc::mmdit::run(p, p.models.dit, p.models.t5, p.models.t5tok, p.models.te1, p.models.clipTok,
+                                   p.models.vae, onProgress);
         if (!m.loaded) {
             detectArch(p.models.unet);
             std::string err;
@@ -5649,6 +5396,30 @@ RunResult run(EvalModel& m, const GenParams& in, const ProgressFn& onProgress) {
     }
 }
 
+// Exported entry point for architectures whose VAE is not the SDXL one (Flux/SD3 AutoencoderKL:
+// 16 latent channels, latents/scale+shift). Same decoder chain, different geometry.
+std::vector<float> vaeDecodeLatent(const GenParams& p, const std::vector<float>& lat, uint32_t H, uint32_t Wd,
+                                   uint32_t latCh, float scale, float shift) {
+    gVaeLatCh = latCh;
+    gVaeScale = scale;
+    gVaeShift = shift;
+    // Mark a non-SD VAE decode. vaeDecode() only special-cases gArch 1/2 and would otherwise
+    // fall through with the caller's 16-ch geometry — but gArch defaults to 2, so a guard like
+    // "set 3 only if not 1/2" left it at SDXL and vaeDecode() overwrote scale to 0.13025 and
+    // latCh to 4. That decoded every 16-ch Flux/SD3 latent as a 4-ch SDXL one (color fringing).
+    gArch = 3;
+    return vaeDecode(p, lat, H, Wd);
+}
+
+// Exported wrapper: write a finished CHW image with the same watermark/info handling the SDXL
+// pipeline uses, so the DiT paths produce identical export semantics.
+bool writeImageOut(const std::string& path, const std::vector<float>& img, uint32_t w, uint32_t h, int compress,
+                   const std::string& info, const std::string& wmModel, bool watermark, const GenParams& p) {
+    ofc::sdxl::watermark::Spec spec{};
+    if (watermark) spec = makeWmSpec(p, wmModel, w, h);
+    return writeImageFile(path, img, w, h, compress, info, watermark ? &spec : nullptr);
+}
+
 bool writePngFile(const std::string& path, const std::vector<float>& rgbChw, uint32_t w, uint32_t h, int compress,
                   const std::string& info) {
     return writeImageFile(path, rgbChw, w, h, compress, info);
@@ -5690,12 +5461,13 @@ RunResult decodeLatentFile(EvalModel& m, const GenParams& in, const std::string&
         if (!ensureDevice(p.spvDir, err, p.device)) fail(err);
         m.deviceName = G.eng.deviceName();
         std::vector<float> lat;
-        uint32_t lh = 0, lw = 0;
+        uint32_t lh = 0, lw = 0, latCh = 4;
         std::string latentModel;
-        if (!readLatent(latentPath, lat, lh, lw, err, &latentModel)) fail(err);
+        if (!readLatent(latentPath, lat, lh, lw, err, &latentModel, &latCh)) fail(err);
         report(onProgress, Progress::Kind::Load, 0, 1, 0.05, 0.0, "decoding latent " + latentPath);
         auto tv = std::chrono::steady_clock::now();
-        std::vector<float> img = vaeDecode(p, lat, lh, lw);
+        std::vector<float> img = latCh == 16 ? vaeDecodeLatent(p, lat, lh, lw, 16, 0.3611f, 0.1159f)
+                                             : vaeDecode(p, lat, lh, lw);
         G.eng.profileDump();
         uint32_t ow = lw * 8, oh = lh * 8;
         if (p.hires > 1.01f) upscaleImageBicubic(img, ow, oh, p.hires);

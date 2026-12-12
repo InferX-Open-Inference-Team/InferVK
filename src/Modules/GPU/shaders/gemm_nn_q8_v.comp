@@ -1,5 +1,5 @@
 #version 450
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // sdvk - see LICENSE at the repository root. No warranty.
 // C[M,N] = A[M,K] * B[K,N] ; A = Q8_0 payload (uint32 packed int8, 4/word) + fp32 scales

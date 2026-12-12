@@ -1,0 +1,25 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 SegmentationFish
+// InferVK - see LICENSE at the repository root. No warranty.
+// Scatter a window-ordered half-head attention result back into token order.
+// src is [n, hc*hd]; dst is [tokens, heads*hd]; dst[token, h0+j] = src[i,j].
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer SRC { float src[]; };
+layout(binding = 1) buffer DST { float dst[]; };
+layout(binding = 2) readonly buffer IDX { uint idx[]; };
+layout(push_constant) uniform PC {
+    uint n;
+    uint hcHD;
+    uint headsHD;
+    uint h0;
+    uint pad;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n * pc.hcHD) return;
+    uint r = i / pc.hcHD;
+    uint j = i % pc.hcHD;
+    dst[idx[r] * pc.headsHD + pc.h0 + j] = src[i];
+}

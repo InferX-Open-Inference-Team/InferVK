@@ -1,11 +1,14 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 SegmentationFish
 // InferVK - see LICENSE at the repository root. No warranty.
 // Command line front end. Everything here maps argv onto GenParams and prints human output;
 // the image itself is produced by sdxl::run(), the same call the HTTP bridge makes.
+#include "Modules/Core/Console.hpp"
 #include "Modules/Diffusion/Eval.hpp"
 #include "Modules/Diffusion/GenParams.hpp"
 #include "Modules/Diffusion/ModelSet.hpp"
+#include "infervk_product.h"
+#include "Modules/Diffusion/ThreeD.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -25,8 +28,9 @@ using namespace ofc::sdxl;
 
 namespace fs = std::filesystem;
 
-static const char* kVersion = "0.4.0";
-static const char* kLicense = "GPL-3.0-only";
+// Version, codename, stage, flare and ash come from infervk_product.h, which
+// cmake/Product.cmake renders out of VERSIONING.md. No version number is written by hand here.
+static const char* kLicense = "AGPL-3.0-only";
 
 // Ctrl+C used to kill the process with several GB of device memory live, which makes the WDDM
 // driver tear the context down mid-command and the display reset (black screen for seconds).
@@ -45,6 +49,7 @@ static void usageImage() {
         "  infervk image --meta <image.png>           print embedded generation parameters\n"
         "  infervk image --line <image.png> [-m <dir>]  print a runnable command from metadata\n"
         "  infervk image --models                     list what a model folder contains\n"
+        "  infervk image --probe-3d <dir>             identify a native 3D model package (no GPU)\n"
         "\n"
         "model:\n"
         "  -m, --model-dir <dir>   folder with unet/ text_encoder/ text_encoder_2/ vae/ tokenizer*/\n"
@@ -62,6 +67,8 @@ static void usageImage() {
         "  --ip-scale <f>          IP-Adapter strength (default 0.6; 0 disables the branch)\n"
         "  --ip-encoder <file>     CLIP ViT-H/14 image tower; auto-detected next to the adapter\n"
         "  --list-models <dir>     print how a folder is classified and exit\n"
+        "  --probe-3d <dir>        report Step1X-3D / Hunyuan3D 2.1 / Omni / Direct3D-V3 layout\n"
+        "                          (header-only; no sampling yet)\n"
         "\n"
         "sampler:\n"
         "  --prompt <text>         prompt (or give it as the first positional argument)\n"
@@ -127,7 +134,7 @@ static void usageImage() {
         "example:\n"
         "  infervk -m models/noobai \"sunflower field, masterpiece\" --vpred --spacing trailing \\\n"
         "    --steps 28 --cfg 3.0 --size 768 --neg \"worst quality, lowres\"\n",
-        kVersion);
+        INFERVK_VERSION_DIAL);
     std::printf("\nlicense: %s (free software, no warranty)\n", kLicense);
 }
 
@@ -137,8 +144,8 @@ static bool isFlag(const std::string& a) { return !a.empty() && a[0] == '-'; }
 struct Parsed {
     GenParams p;
     bool help = false, version = false, listModels = false;
-    bool check = false, bench = false, ipCheck = false;
-    std::string listDir;
+    bool check = false, bench = false, ipCheck = false, probe3d = false;
+    std::string listDir, probe3dDir;
     std::string decodeIn;
     std::string metaIn;
     std::string lineIn;
@@ -192,6 +199,59 @@ static Parsed parseArgs(int argc, char** argv) {
         } else if (a == "--vae") {
             if (!need(i, argc, a.c_str(), o)) break;
             p.models.vae = val();
+            i++;
+        } else if (a == "--arch") {
+            if (!need(i, argc, a.c_str(), o)) break;
+            std::string v = val();
+            i++;
+            if (v == "flux" || v == "flux1" || v == "dit" || v == "3")
+                p.arch = 3;
+            else if (v == "auto" || v == "0")
+                p.arch = 0;
+            else if (v == "sd15" || v == "1")
+                p.arch = 1;
+            else if (v == "sdxl" || v == "2")
+                p.arch = 2;
+            else {
+                std::fprintf(stderr, "error: --arch expects auto|sd15|sdxl|flux\n");
+                std::exit(2);
+            }
+        } else if (a == "--dit") {
+            if (!need(i, argc, a.c_str(), o)) break;
+            p.models.dit = val();
+            p.arch = 3;
+            i++;
+        } else if (a == "--t5") {
+            if (!need(i, argc, a.c_str(), o)) break;
+            p.models.t5 = val();
+            i++;
+        } else if (a == "--t5-tok") {
+            if (!need(i, argc, a.c_str(), o)) break;
+            p.models.t5tok = val();
+            i++;
+        } else if (a == "--clip-tok") {
+            if (!need(i, argc, a.c_str(), o)) break;
+            p.models.clipTok = val();
+            i++;
+        } else if (a == "--ae") {
+            if (!need(i, argc, a.c_str(), o)) break;
+            p.models.vae = val();
+            i++;
+        } else if (a == "--guidance") {
+            if (!need(i, argc, a.c_str(), o)) break;
+            p.guidance = (float)std::atof(val().c_str());
+            i++;
+        } else if (a == "--flow-shift") {
+            if (!need(i, argc, a.c_str(), o)) break;
+            p.flowShift = (float)std::atof(val().c_str());
+            i++;
+        } else if (a == "--vae-scale") {
+            if (!need(i, argc, a.c_str(), o)) break;
+            p.vaeScale = (float)std::atof(val().c_str());
+            i++;
+        } else if (a == "--vae-shift") {
+            if (!need(i, argc, a.c_str(), o)) break;
+            p.vaeShift = (float)std::atof(val().c_str());
             i++;
         } else if (a == "--weights-host") {
             // UNet weights live in host memory; the GPU streams them over PCIe each step.
@@ -249,6 +309,11 @@ static Parsed parseArgs(int argc, char** argv) {
             if (!need(i, argc, a.c_str(), o)) break;
             o.listModels = true;
             o.listDir = val();
+            i++;
+        } else if (a == "--probe-3d") {
+            if (!need(i, argc, a.c_str(), o)) break;
+            o.probe3d = true;
+            o.probe3dDir = val();
             i++;
         } else if (a == "--models") {
             o.listModels = true;
@@ -618,12 +683,13 @@ static void usageTop() {
         "                              (run \"infervk lm --help\" for details)\n"
         "  infervk image <args...>     SDXL text-to-image\n"
         "  infervk audio <args...>     Stable Audio Open text-to-audio\n"
+        "  infervk 3d <args...>        local SDF -> mesh stage (run \"infervk 3d --help\")\n"
         "  infervk server <args...>    OpenAI-compatible HTTP server (webui included)\n"
         "  infervk <args...>           legacy form: same as \"infervk image <args...>\"\n"
         "\n"
         "backends are separate executables next to infervk (infervk-lm.exe, ...); this\n"
         "entry forwards to them and reports their exit code.\n",
-        kVersion);
+        INFERVK_VERSION_DIAL);
 }
 
 #ifdef _WIN32
@@ -684,7 +750,47 @@ static std::string selfDir() {
 #endif
 }
 
+static std::string humanBytes(uint64_t n) {
+    static const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+    int u = 0;
+    double v = (double)n;
+    while (v >= 1024.0 && u + 1 < 5) {
+        v /= 1024.0;
+        u++;
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.2f %s", v, units[u]);
+    return buf;
+}
+
+static void printThreeDProbe(const ofc::threed::Probe& p, const std::string& dir) {
+    std::printf("3d package:  %s\n", dir.c_str());
+    std::printf("  family:    %s\n", p.familyName.c_str());
+    std::printf("  role:      %s\n", p.role.c_str());
+    if (!p.configPath.empty()) std::printf("  config:    %s\n", p.configPath.c_str());
+    if (p.latentTokens > 0 || p.latentChannels > 0)
+        std::printf("  latent:    %d x %d\n", p.latentTokens, p.latentChannels);
+    if (p.depth > 0 || p.singleDepth > 0) {
+        std::printf("  dit:       %d joint + %d single blocks, %d hidden, %d heads x %d, ctx %d\n",
+                    p.depth, p.singleDepth, p.hidden, p.heads, p.headDim, p.contextDim);
+    } else if (p.hidden > 0) {
+        std::printf("  dit:       %d hidden, %d heads x %d, ctx %d\n", p.hidden, p.heads, p.headDim, p.contextDim);
+    }
+    if (p.resolution > 0) std::printf("  voxel:     %d^3, patch %d\n", p.resolution, p.patch);
+    if (p.numExperts > 0)
+        std::printf("  moe:       %d/%d layers, %d experts, top-%d\n",
+                    p.numMoeLayers, p.depth, p.numExperts, p.moeTopK);
+    std::printf("  weights:   %s in %zu files\n", humanBytes(p.weightBytes).c_str(), p.components.size());
+    for (const auto& c : p.components)
+        std::printf("    %-20s %10s  %s\n", c.role.c_str(), humanBytes(c.bytes).c_str(), c.path.c_str());
+    std::printf("  status:    %s\n", ofc::threed::runnable(p) ? "runnable" : "probe only - no 3D sampler in the engine yet");
+    for (const auto& n : p.notes) std::printf("  maps to:   %s\n", n.c_str());
+    for (const auto& m : p.missing) std::printf("  missing:   %s\n", m.c_str());
+    for (const auto& w : p.warn) std::printf("  warning:   %s\n", w.c_str());
+}
+
 int main(int argc, char** argv) {
+    ofc::enableUtf8Console();
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
@@ -698,10 +804,10 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (sub == "--version" || sub == "-V") {
-            std::printf("InferVK %s\n", kVersion);
+            std::printf("%s\n", INFERVK_VERSION);
             return 0;
         }
-        if (sub == "lm" || sub == "audio" || sub == "server") {
+        if (sub == "lm" || sub == "audio" || sub == "server" || sub == "3d") {
             const std::string dir = selfDir();
             const std::string exe =
                 dir.empty() ? "" : dir + "/" + "infervk-" + sub + ".exe";
@@ -727,7 +833,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (o.version) {
-        std::printf("infervk image %s\nlicense: %s\n", kVersion, kLicense);
+        std::printf("infervk image %s\nlicense: %s\n", INFERVK_VERSION_DIAL, kLicense);
         return 0;
     }
     if (!o.err.empty()) {
@@ -765,9 +871,26 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (o.probe3d) {
+        ofc::threed::Probe tp;
+        std::string err;
+        if (!ofc::threed::probeDir(o.probe3dDir, tp, err)) {
+            std::printf("error: %s\n", err.c_str());
+            return 1;
+        }
+        printThreeDProbe(tp, o.probe3dDir);
+        return 0;
+    }
+
     if (o.listModels) {
         std::string dir = o.listDir.empty() ? p.models.modelDir : o.listDir;
         if (dir.empty()) dir = ".";
+        ofc::threed::Probe tp;
+        std::string terr;
+        if (ofc::threed::probeDir(dir, tp, terr)) {
+            printThreeDProbe(tp, dir);
+            return 0;
+        }
         GenParams probe = p;
         probe.models.modelDir = dir;
         ModelSet set;
@@ -779,10 +902,20 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::printf("model dir: %s\n", dir.c_str());
-        std::printf("  unet:    %s\n", probe.models.unet.c_str());
-        std::printf("  clip-l:  %s\n", probe.models.te1.c_str());
-        std::printf("  clip-g:  %s\n", probe.models.te2.c_str());
-        std::printf("  vae:     %s\n", probe.models.vae.c_str());
+        if (probe.arch == 3) {
+            std::printf("  arch:    flux (joint-attention DiT)\n");
+            std::printf("  dit:     %s\n", probe.models.dit.c_str());
+            std::printf("  t5:      %s\n", probe.models.t5.c_str());
+            std::printf("  clip-l:  %s\n", probe.models.te1.c_str());
+            std::printf("  vae:     %s\n", probe.models.vae.c_str());
+            if (!probe.models.t5tok.empty()) std::printf("  t5-tok:  %s\n", probe.models.t5tok.c_str());
+            if (!probe.models.clipTok.empty()) std::printf("  clip-tok:%s\n", probe.models.clipTok.c_str());
+        } else {
+            std::printf("  unet:    %s\n", probe.models.unet.c_str());
+            std::printf("  clip-l:  %s\n", probe.models.te1.c_str());
+            std::printf("  clip-g:  %s\n", probe.models.te2.c_str());
+            std::printf("  vae:     %s\n", probe.models.vae.c_str());
+        }
         if (!probe.models.tok1.empty()) std::printf("  tok1:    %s\n", probe.models.tok1.c_str());
         if (!probe.models.tok2.empty()) std::printf("  tok2:    %s\n", probe.models.tok2.c_str());
         if (!probe.models.taesd.empty()) std::printf("  taesd:   %s\n", probe.models.taesd.c_str());

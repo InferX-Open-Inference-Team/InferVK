@@ -3,6 +3,11 @@ project(InferVK LANGUAGES C CXX VERSION 0.4.6)
 
 set(INFERVK_LICENSE "AGPL-3.0-only")
 
+# ---- identity ----
+# VERSIONING.md §9: one string, three renderings. Rendered here into build/generated/
+# infervk_product.h so the front ends never carry a hand-written version number.
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Product.cmake)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -87,6 +92,7 @@ add_library(infervkcore STATIC
 target_include_directories(infervkcore PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Modules/Diffusion
+    ${CMAKE_BINARY_DIR}/generated
     "$ENV{VULKAN_SDK}/Include"
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Modules/GPU/volk
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Modules/GPU
@@ -158,54 +164,64 @@ if(INFERVK_BUILD_SERVER)
 endif()
 
 # ---- tools: read-only diagnostics ----
-add_executable(vkbudget tools/vkbudget.cpp)
-target_link_libraries(vkbudget PRIVATE infervkcore)
+# These four are scratch harnesses, not part of the engine, and they are not tracked, so a fresh
+# checkout may legitimately lack them. Guard on existence instead of failing the whole configure.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/vkbudget.cpp)
+    add_executable(vkbudget tools/vkbudget.cpp)
+    target_link_libraries(vkbudget PRIVATE infervkcore)
+endif()
 
 # ---- SparseDiT window-partition reference check (CPU only) ----
-add_executable(spdit_ref tools/spdit_ref.cpp)
-target_link_libraries(spdit_ref PRIVATE infervkcore)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/spdit_ref.cpp)
+    add_executable(spdit_ref tools/spdit_ref.cpp)
+    target_link_libraries(spdit_ref PRIVATE infervkcore)
+endif()
 
-add_executable(spdit_fwd_ref tools/spdit_fwd_ref.cpp)
-target_link_libraries(spdit_fwd_ref PRIVATE infervkcore)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/spdit_fwd_ref.cpp)
+    add_executable(spdit_fwd_ref tools/spdit_fwd_ref.cpp)
+    target_link_libraries(spdit_fwd_ref PRIVATE infervkcore)
+endif()
 
-add_executable(ggufinfo tools/ggufinfo.cpp)
-target_link_libraries(ggufinfo PRIVATE infervkcore)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/ggufinfo.cpp)
+    add_executable(ggufinfo tools/ggufinfo.cpp)
+    target_link_libraries(ggufinfo PRIVATE infervkcore)
+endif()
+
+# ---- tests ----
+# Every harness under tests/ is an untracked scratch file, so a checkout may bring none of them.
+# Each target is therefore guarded: a missing test file skips its target instead of breaking the
+# whole configure (which is how a cleaned tree used to fail).
+function(ofc_test name)
+    set(srcs ${ARGN})
+    foreach(s ${srcs})
+        if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${s})
+            message(STATUS "skip ${name}: ${s} not present")
+            return()
+        endif()
+    endforeach()
+    add_executable(${name} ${srcs})
+    target_link_libraries(${name} PRIVATE infervkcore)
+endfunction()
 
 # ---- host-side allocator property test ----
-add_executable(lolavamem_test tests/lolavamem_test.cpp src/Modules/GPU/lolavamem.cpp)
-target_include_directories(lolavamem_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/lolavamem_test.cpp)
+    add_executable(lolavamem_test tests/lolavamem_test.cpp src/Modules/GPU/lolavamem.cpp)
+    target_include_directories(lolavamem_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+endif()
 
 # ---- audio module: pure CPU, links nothing GPU ----
-add_executable(audio_test tests/audio_test.cpp src/Modules/Audio/Wav.cpp src/Modules/Audio/Dsp.cpp)
-target_include_directories(audio_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/audio_test.cpp)
+    add_executable(audio_test tests/audio_test.cpp src/Modules/Audio/Wav.cpp src/Modules/Audio/Dsp.cpp)
+    target_include_directories(audio_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+endif()
 
-# ---- fused attention operator numeric + latency check ----
-add_executable(fused_attn_test tests/fused_attn_test.cpp)
-target_link_libraries(fused_attn_test PRIVATE infervkcore)
-
-# ---- q8 GEMM tile-variant microbenchmark ----
-add_executable(gemm_q8_bench tests/gemm_q8_bench.cpp)
-target_link_libraries(gemm_q8_bench PRIVATE infervkcore)
-
-# ---- marching cubes vs marching tetrahedra surface check ----
-add_executable(marching_cubes_test tests/marching_cubes_test.cpp)
-target_link_libraries(marching_cubes_test PRIVATE infervkcore)
-
-# ---- grid_sample 2D/3D operator check ----
-add_executable(grid_sample_test tests/grid_sample_test.cpp)
-target_link_libraries(grid_sample_test PRIVATE infervkcore)
-
-# ---- rotary embedding variants vs CPU references ----
-add_executable(rope_test tests/rope_test.cpp)
-target_link_libraries(rope_test PRIVATE infervkcore)
-
-# ---- general N-D im2col / zero_insert (conv + conv_transpose) operator check ----
-add_executable(im2col_test tests/im2col_test.cpp)
-target_link_libraries(im2col_test PRIVATE infervkcore)
-
-# ---- CPU-only shader discovery / first-run compile check (no Vulkan device needed) ----
-add_executable(shader_cache_test tests/shader_cache_test.cpp)
-target_link_libraries(shader_cache_test PRIVATE infervkcore)
+ofc_test(fused_attn_test      tests/fused_attn_test.cpp)
+ofc_test(gemm_q8_bench        tests/gemm_q8_bench.cpp)
+ofc_test(marching_cubes_test  tests/marching_cubes_test.cpp)
+ofc_test(grid_sample_test     tests/grid_sample_test.cpp)
+ofc_test(rope_test            tests/rope_test.cpp)
+ofc_test(im2col_test          tests/im2col_test.cpp)
+ofc_test(shader_cache_test    tests/shader_cache_test.cpp)
 
 # ---- install: binaries plus the GLSL sources the runtime cache compiles on first use ----
 if(INFERVK_BUILD_CLI)

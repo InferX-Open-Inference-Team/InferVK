@@ -1,0 +1,114 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 SegmentationFish
+// InferVK - see LICENSE at the repository root. No warranty.
+// C[M,N] = A[M,K] * B[N,K]^T ; A fp32 row-major, B = FP8 E4M3 bytes (one per element).
+// Same tiling as gemm_nt_q8_v; the weight tile is decoded through a 256-entry LUT that every
+// workgroup builds once (256 threads, one entry each) so the inner loop is a table read.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer Bf { uint bf[]; };
+layout(binding = 2) writeonly buffer C { float c[]; };
+layout(push_constant) uniform PC { uint M; uint N; uint K; uint mode;
+                                  uint sA; uint sB; uint sC; uint batch;
+                                  uint lda; uint ldb; uint ldc; uint pad; } pc;
+
+#ifndef FBM
+#define FBM 64
+#endif
+#ifndef FBN
+#define FBN 64
+#endif
+#ifndef FBK
+#define FBK 16
+#endif
+const uint BM = FBM, BN = FBN, BK = FBK, TM = FBM / 16, TN = FBN / 16;
+shared float As[BM][BK + 1];
+shared float Bs[BN][BK + 1];
+shared float lut[256];
+
+float e4m3(uint b){
+    uint s = (b >> 7u) & 1u;
+    uint e = (b >> 3u) & 0xFu;
+    uint m = b & 0x7u;
+    float v;
+    if (e == 0u) v = float(m) * (1.0 / 8.0) * exp2(-6.0);   // subnormal
+    else v = (1.0 + float(m) / 8.0) * exp2(float(e) - 7.0);
+    return s != 0u ? -v : v;
+}
+
+void main(){
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint by = gl_WorkGroupID.y;
+    uint bx = gl_WorkGroupID.x;
+    uint zo = gl_WorkGroupID.z;
+    uint ao = zo * pc.sA;
+    uint co = zo * pc.sC;
+    uint lda = pc.lda == 0u ? pc.K : pc.lda;
+    uint ldc = pc.ldc == 0u ? pc.N : pc.ldc;
+
+    lut[tid] = e4m3(tid);
+    barrier();
+
+    float acc[TM][TN];
+    for(uint i=0;i<TM;i++)
+        for(uint j=0;j<TN;j++) acc[i][j]=0.0;
+
+    uint nTiles = (pc.K + BK - 1) / BK;
+    for(uint t=0;t<nTiles;t++){
+        uint kBase = t * BK;
+        for(uint e = tid; e < (BM*BK)/4u; e += 256u){
+            uint r = (e*4u) / BK;
+            uint cc = (e*4u) % BK;
+            uint gr = by*BM + r;
+            uint gc = kBase + cc;
+            if (gr < pc.M && gc + 3u < pc.K) {
+                vec4 v = vec4(a[ao + gr*lda + gc + 0u], a[ao + gr*lda + gc + 1u],
+                              a[ao + gr*lda + gc + 2u], a[ao + gr*lda + gc + 3u]);
+                As[r][cc + 0u] = v.x; As[r][cc + 1u] = v.y;
+                As[r][cc + 2u] = v.z; As[r][cc + 3u] = v.w;
+            } else {
+                As[r][cc + 0u] = 0.0; As[r][cc + 1u] = 0.0;
+                As[r][cc + 2u] = 0.0; As[r][cc + 3u] = 0.0;
+            }
+        }
+        // B: four consecutive fp8 bytes per word, decoded through the LUT
+        for (uint e = tid; e < (BN*BK)/4u; e += 256u) {
+            uint r = (e*4u) / BK;
+            uint cc = (e*4u) % BK;
+            uint gr = bx*BN + r;
+            uint gc = kBase + cc;
+            if (gr < pc.N && gc + 3u < pc.K) {
+                uint w = bf[(gr * pc.K + gc) >> 2];
+                Bs[r][cc + 0u] = lut[w & 0xFFu];
+                Bs[r][cc + 1u] = lut[(w >> 8u) & 0xFFu];
+                Bs[r][cc + 2u] = lut[(w >> 16u) & 0xFFu];
+                Bs[r][cc + 3u] = lut[(w >> 24u) & 0xFFu];
+            } else {
+                Bs[r][cc + 0u] = 0.0; Bs[r][cc + 1u] = 0.0;
+                Bs[r][cc + 2u] = 0.0; Bs[r][cc + 3u] = 0.0;
+            }
+        }
+        barrier();
+        for(uint k=0;k<BK;k++){
+            float av[TM];
+            float bv[TN];
+            for(uint i=0;i<TM;i++) av[i]=As[ty*TM+i][k];
+            for(uint j=0;j<TN;j++) bv[j]=Bs[tx*TN+j][k];
+            for(uint i=0;i<TM;i++)
+                for(uint j=0;j<TN;j++) acc[i][j]+=av[i]*bv[j];
+        }
+        barrier();
+    }
+    for(uint i=0;i<TM;i++)
+        for(uint j=0;j<TN;j++){
+            uint gr = by*BM + ty*TM + i;
+            uint gc = bx*BN + tx*TN + j;
+            if(gr < pc.M && gc < pc.N){
+                if(pc.mode == 0u) c[co + gr*ldc + gc] = acc[i][j];
+                else c[co + gr*ldc + gc] += acc[i][j];
+            }
+        }
+}
