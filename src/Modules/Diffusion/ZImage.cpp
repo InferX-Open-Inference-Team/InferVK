@@ -507,29 +507,36 @@ void makeAux(std::vector<uint32_t>& aux, uint32_t tokens, uint32_t valid, uint32
     };
     uint32_t at = 0;
     if (unified) {
-        for (uint32_t f = 0; f < 1; f++)
-            for (uint32_t h = 0; h < Htok; h++)
-                for (uint32_t w = 0; w < Wtok; w++, at++) {
-                    uint32_t idx = f * Htok * Wtok + h * Wtok + w;
-                    if (idx < valid) set(at, capPadded + 1 + f, h, w);
-                }
-        // Image padding tokens keep their zero ids; caption starts after the padded image block.
-        // In the unified call `capPadded` is the padded IMAGE token count (a confusing legacy name),
-        // so the number of caption rows is total - imageTokens, not imageTokens itself. Using the
-        // latter wrote far past auxUni and crashed before the first block.
+        // In the unified call the 4th argument (`capPadded`) is actually the padded IMAGE token
+        // count (a legacy naming). The reference assigns the caption block to time positions
+        // 0..cap-1 and offsets the image block by cap+1. Our physical layout is
+        // [image, caption], so we keep image time = imagePad + f and caption time = i, which
+        // preserves the same relative RoPE distance between a caption token and the image
+        // block as the reference's [caption, image] order.
         const uint32_t imageLen = Htok * Wtok;
         const uint32_t imageTokens = imageLen + ((32 - imageLen % 32) % 32);
-        const uint32_t captionRows = tokens > imageTokens ? tokens - imageTokens : 0;
-        for (uint32_t i = 0; i < captionRows; i++) set(imageTokens + i, 1 + i, 0, 0);
-    } else if (Htok != 0) {
+        const uint32_t imageTimeOffset = capPadded;  // padded image block length
         for (uint32_t f = 0; f < 1; f++)
             for (uint32_t h = 0; h < Htok; h++)
                 for (uint32_t w = 0; w < Wtok; w++, at++) {
                     uint32_t idx = f * Htok * Wtok + h * Wtok + w;
-                    if (idx < valid) set(at, capPadded + 1 + f, h, w);
+                    if (idx < valid) set(at, imageTimeOffset + f, h, w);
+                }
+        const uint32_t captionRows = tokens > imageTokens ? tokens - imageTokens : 0;
+        for (uint32_t i = 0; i < captionRows; i++) set(imageTokens + i, i, 0, 0);
+    } else if (Htok != 0) {
+        // Standalone image block: time starts after the (conceptual) caption block, matching the
+        // reference's `pos_start=(cap_len + 1, 0, 0)` for the image.
+        const uint32_t capBlock = capPadded;
+        for (uint32_t f = 0; f < 1; f++)
+            for (uint32_t h = 0; h < Htok; h++)
+                for (uint32_t w = 0; w < Wtok; w++, at++) {
+                    uint32_t idx = f * Htok * Wtok + h * Wtok + w;
+                    if (idx < valid) set(at, capBlock + f, h, w);
                 }
     } else {
-        for (uint32_t i = 0; i < capPadded; i++) set(i, 1 + i, 0, 0);
+        // Standalone caption block: positions along the time axis, matching `pos_start=(0,0,0)`.
+        for (uint32_t i = 0; i < capPadded; i++) set(i, i, 0, 0);
     }
 }
 
