@@ -54,6 +54,10 @@ MIT license; that notice is kept in `volk.h`.
   sliced per expert and dequantised in-shader, so only the selected experts are ever read from disk or VRAM
 - **Weights that fit the card**: every matrix is either resident (raw Q4_K/Q5_K/Q6_K/Q8_0 bytes) or streamed
   per layer through the in-step upload ring; an 8 GB card runs models larger than its VRAM
+- **Z-Image-Turbo pipeline (experimental)**: `--arch zimage` pairs a Qwen3-4B hidden-state encoder with a
+  GGUF K-quant Z-Image transformer and the shared 16-channel Flux AE; Qwen and transformer never share VRAM,
+  and the step arena is rewound per head/block so 512² fits an 8 GB card. It currently runs end to end but
+  still needs numerical verification (see [Known issues](#known-issues))
 
 ## Measured performance (RX 580 8 GB)
 
@@ -230,6 +234,42 @@ build/infervk.exe -m model "your prompt, masterpiece" \
 ```
 
 `OFC_KERNEL_PROFILE=1` prints a per-kernel GPU-time table.
+
+### Z-Image-Turbo (experimental)
+
+`--arch zimage` selects a separate pipeline: Qwen3-4B encodes the prompt, a GGUF K-quant Z-Image
+transformer samples the 16-channel latent, and the shared Flux AutoencoderKL decodes it. Supply all
+three components explicitly; the tokenizer is embedded in the Qwen GGUF:
+
+```bash
+build/infervk.exe image --arch zimage \
+  --unet E:/ofc-data/z-image/z-image-turbo-Q4_K_M.gguf \
+  --qwen E:/ofc-data/z-image/Qwen3-4B-Q4_K_M.gguf \
+  --vae  E:/ofc-data/flux1/ae-bf16.safetensors \
+  --prompt "a red sports car on a mountain road, sunlight, high detail" \
+  --size 512 --steps 9 --cfg 1 --seed 7 \
+  --step-mb 384 --scratch-mb 128 --spv build/shaders \
+  --out output/zimage.png
+```
+
+`--arch zimage` defaults to 9 steps and CFG 1 (one transformer pass); `--steps` / `--cfg` still override.
+Canvas edges must be multiples of 16. CFG > 1 runs a second Qwen encoding and a second transformer pass.
+The 3.9 GB weight pool is close to the RX 580's single-allocation ceiling, so keep `--step-mb` at 384 or
+above for 512² and free system RAM before loading; 256 MB is not enough for the joint-attention blocks.
+On a low-RAM machine, cache the conditioning once and reuse it:
+
+```bash
+# first run: writes prompt conditioning (21 x 2560 floats)
+ZIMAGE_CAP_OUT=output/zimage_cap.f32 build/infervk.exe image --arch zimage \
+  --unet <transformer.gguf> --qwen <qwen3.gguf> --vae <ae.safetensors> --prompt "..." --steps 2 ...
+
+# later runs: no Qwen load, --qwen can be omitted
+ZIMAGE_CAP_IN=output/zimage_cap.f32 build/infervk.exe image --arch zimage \
+  --unet <transformer.gguf> --vae <ae.safetensors> --prompt "..." --steps 9 --cfg 1 ...
+```
+
+`ZIMAGE_CAP_IN` requires CFG 1. `ZIMAGE_DEBUG=1` prints per-block arena usage and per-step latent /
+prediction RMS. See [Known issues](#known-issues) for the current output-quality status.
 
 ## Text generation (`infervk lm`)
 
@@ -488,6 +528,11 @@ webui/        static web front end
 
 ## Known issues
 
+- **Z-Image-Turbo is plumbing-complete, not visually verified.** The pipeline compiles and runs end to
+  end (Qwen3 encoding → transformer → Flux AE → PNG), but at 512² / 9 steps it still produces noise.
+  Path fixes so far cover arena reuse, VAE handoff and latent geometry, patchify order, final-layer SiLU,
+  Qwen hidden-state layer, and `copy_nd` strides. Numerical verification of the K-quant GEMM / attention
+  layout is still pending.
 - **Hassaku XL Lightning Q8 GGUF** (in the local model library) is marked `experimental` but no
   longer looks corrupted: 512² is outside its 1024² training distribution and produces kaleidoscope
   noise, while **768² with 4 steps / cfg 1.5 / eps is coherent** (with or without `--unet-q8`).
@@ -519,6 +564,7 @@ webui/        static web front end
 - [x] Hotspot optimization: fused tiled attention, vectorised q8 GEMM loads, bias epilogue
 - [x] LoRA key mapping and merge (Kohya / PEFT / LDM, UNet + text encoder); numerically verified
 - [x] IP-Adapter SDXL (CLIP ViT-H/14 + image_proj, 70 cross-attention layers); numerically verified
+- [ ] Z-Image-Turbo numerical verification (pipeline runs; output is still noise)
 - [ ] IP-Adapter in the web UI / server API, multiple adapters, `ip_adapter_masks`, Plus variants
 - [ ] DoRA magnitude application
 - [x] Causal-decoder LLM inference (`infervk-lm`) with batched prefill
