@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 377 377" width="377" height="377" role="img" aria-label="InferVK">
+  <rect width="376.4" height="376.4" fill="#07121d"/>
+  <g fill="#ac162c">
+    <path d="m324.6 129.2-48.9 56.4 50.5 62.2h-26.2l-50.1-61.4 49.3-57.2z"/>
+    <path d="m86.9 128.8h23l51.2 109.9-3 8.7h-16.9z"/>
+    <path d="m221.4 247.4v-118.6h20.8v118.6z"/>
+    <path d="m164.3 232.5-11.3-24.2 35.2-79.5h22.7z"/>
+    <path d="m110.3 130-9.5-.5-13.5-.3v-.4h22.6z"/>
+    <path d="m110.3 130-5.8-.8v-.4h5.4z"/>
+  </g>
+  <path fill="#fdfdfd" d="m105.2 247.2-55-118.6h20.7l55 118.6z"/>
+</svg>

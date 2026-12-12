@@ -1,0 +1,32 @@
+<svg version="1.2" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 377 377" width="4096" height="4096">
+	<title>ivks</title>
+	<style>
+		.s0 { fill: #000000 } 
+		.s1 { fill: #ac162c } 
+		.s2 { fill: #fdfdfd } 
+		.s3 { fill: #07121d } 
+		.s4 { fill: #07131e } 
+		.s5 { fill: #587d92 } 
+		.s6 { fill: #51748b } 
+		.s7 { fill: #567b92 } 
+		.s8 { fill: #547c94 } 
+	</style>
+	<g>
+		<g>
+			<path class="s0" d="m0 376.4v-376.4h376.4v376.4z"/>
+			<path class="s1" d="m324.6 129.2l-48.9 56.4 50.5 62.2h-26.2l-50.1-61.4 49.3-57.2z"/>
+			<path class="s1" d="m86.9 128.8h23l51.2 109.9-3 8.7h-16.9z"/>
+			<path class="s1" d="m221.4 247.4v-118.6h20.8v118.6z"/>
+			<path class="s2" d="m105.2 247.2l-55-118.6h20.7l55 118.6z"/>
+			<path class="s1" d="m164.3 232.5l-11.3-24.2 35.2-79.5h22.7z"/>
+			<path class="s1" d="m110.3 130l-9.5-0.5-13.5-0.3v-0.4h22.6z"/>
+			<path class="s3" d=""/>
+			<path class="s4" d=""/>
+			<path class="s5" d=""/>
+			<path class="s6" d=""/>
+			<path class="s7" d=""/>
+			<path class="s1" d="m110.3 130l-5.8-0.8v-0.4h5.4z"/>
+			<path class="s8" d=""/>
+		</g>
+	</g>
+</svg>

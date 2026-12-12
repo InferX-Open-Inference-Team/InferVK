@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InferVK — diffusion, audio and language models on one Vulkan engine</title>
+<meta name="description" content="An inference engine written directly against Vulkan compute. No framework, no CUDA — one GPU, one model folder.">
+<meta name="theme-color" content="#ffffff">
+<link rel="icon" href="assets/ivks-square.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/inter-tight-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<button class="theme" id="theme-btn" type="button" aria-pressed="false" aria-label="Switch theme">
+  <svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.6v2.6M12 18.8v2.6M2.6 12h2.6M18.8 12h2.6M5.4 5.4l1.8 1.8M16.8 16.8l1.8 1.8M18.6 5.4l-1.8 1.8M7.2 16.8l1.8 1.8"/></svg>
+  <svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.4A8.4 8.4 0 0 1 9.6 4a8.4 8.4 0 1 0 10.4 10.4Z"/></svg>
+</button>
+
+<main class="stage">
+  <img class="mark" src="assets/ivks-square.svg" alt="InferVK" width="88" height="88">
+
+  <h1 class="tagline">Diffusion, audio and language models<br>on one Vulkan engine.</h1>
+
+  <div class="actions">
+    <a class="btn btn-primary" href="https://github.com/SegmentationFish/InferVk/releases">Download</a>
+    <a class="btn btn-secondary" href="https://github.com/SegmentationFish/InferVk#build">Build</a>
+  </div>
+</main>
+
+<script src="script.js"></script>
+</body>
+</html>
