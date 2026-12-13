@@ -116,6 +116,10 @@ public:
     void copyBuf(BufRef dst, BufRef src);   // buffer copy
     void endStep();
     void waitStep();
+    // Submit + wait for everything recorded so far, then open a fresh command buffer on the same
+    // arenas. Debug aid: a GPU fault inside a long step is otherwise only reported at the next
+    // submit, with no clue which kernel caused it.
+    void flushRecorded();
 
     // ---- step replay: record once, resubmit every step (command graph shapes/scalars must be static) ----
     // requirement: the dispatch sequence and all push constants must be byte-identical every step (varying scalars go through device buffers);

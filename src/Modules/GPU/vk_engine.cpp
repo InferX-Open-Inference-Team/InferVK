@@ -1409,6 +1409,13 @@ void Engine::endStep() {
     if (replayEnabled_ && !cachedCmd_) cachedCmd_ = stepCmd_;  // keep the first recorded graph for replay
 }
 
+void Engine::flushRecorded() {
+    if (!inStep_ || replayMode_) return;
+    endStep();
+    waitStep();   // also frees stepCmd_ and nulls it
+    beginPass();  // fresh command buffer, arenas untouched
+}
+
 void Engine::waitStep() {
     auto t0 = std::chrono::steady_clock::now();
     if (replayMode_) {
