@@ -22,10 +22,36 @@ shared float Bs[BN][BK + 1];
 
 float h2f(uint bits) { return unpackHalf2x16(bits).x; }
 
+// Q2_K: 256 values per 84-byte super-block. scales[16] at +0 (4-bit scale in low nibble,
+// 4-bit min in high nibble), 2-bit quants at +16 (64 bytes), fp16 d at +80, dmin at +82.
+// Layout mirrors dequantQ2K() in Gguf.cpp. `within` is the value index inside the block.
+float q2At(uint base, uint within) {
+    // Two 128-value halves; each half has 4 groups of 32 values, and within a group there are
+    // 16 values per 2-bit shift plane (shift = 0,2,4,6).
+    uint half_ = within / 128u;
+    uint rem = within % 128u;
+    uint j = rem / 32u;            // 0..3
+    uint l = rem % 32u;            // 0..31; l<16 = plane0, l>=16 = plane1
+    uint qBase = base + 16u + half_ * 32u;
+    uint qb = qBase + l;           // quant bytes q[0..31] for this half (2 bits per value)
+    uint plane = l >> 4u;          // l<16 uses scales[2j], l>=16 uses scales[2j+1]
+    uint qsIdx = half_ * 8u + j * 2u + plane;
+    uint sc = byteAt(base + qsIdx);
+    float d = h2f(uint(byteAt(base + 80u)) | (uint(byteAt(base + 81u)) << 8));
+    float dmin = h2f(uint(byteAt(base + 82u)) | (uint(byteAt(base + 83u)) << 8));
+    uint shift = j * 2u;
+    uint q = (byteAt(qb) >> shift) & 3u;
+    return d * float(sc & 0xFu) * float(q) - dmin * float(sc >> 4u);
+}
+
 // value at (row n, column k) of a quantised matrix stored row-major with K contiguous.
-// pc.pad carries the GGML type: 12 = Q4_K (144 B/block), 13 = Q5_K (176 B/block).
+// pc.pad carries the GGML type: 10 = Q2_K (84 B/block), 12 = Q4_K (144 B/block), 13 = Q5_K (176 B/block).
 float qAt(uint n, uint k) {
-    uint type = pc.pad;                       // 12 Q4_K, 13 Q5_K, 14 Q6_K
+    uint type = pc.pad;                       // 10 Q2_K, 12 Q4_K, 13 Q5_K, 14 Q6_K
+    if (type == 10u) {
+        uint base = n * (pc.K / QK_K * 84u) + (k / QK_K) * 84u;
+        return q2At(base, k % QK_K);
+    }
     bool q5 = (type == 13u), q6 = (type == 14u);
     uint blockBytes = q5 ? 176u : (q6 ? 210u : BLOCK_BYTES);
     uint rowBytes = (pc.K / QK_K) * blockBytes;
