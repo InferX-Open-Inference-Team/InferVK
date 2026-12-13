@@ -99,10 +99,12 @@ All notable changes to InferVK. The project is pre-1.0; the format follows
   q projection, RoPE and the attention output all ran with a 2560-float row stride, so 1536 values
   per row spilled into the next row and `o_proj` read a mixture of two tokens. Qwen2/LLaMA have
   `n_head * head_dim == dim`, which is why this stayed hidden; **Z-Image's text conditioning has
-  been numerically wrong since it landed**. The attention scratch is now sized by the q width and
-  every stride follows it (`QD == dim` reproduces the old behaviour exactly for other arches).
-  Against a torch reference the layer-2..5 hidden states went from `max 1.6..6.4` to `max 1.3e-4`,
-  `mean 7.5e-7`.
+  been numerically wrong since it landed — fatally so**. The attention scratch is now sized by the
+  q width and every stride follows it (`QD == dim` reproduces the old behaviour exactly for other
+  arches). Against a torch reference the layer-2..5 hidden states went from `max 1.6..6.4` to
+  `max 1.3e-4`, `mean 7.5e-7`. A/B on Z-Image-Turbo (same prompt/seed/steps): the old row stride
+  renders abstract colour bands, the fixed one renders the requested red sports car on a mountain
+  road. The earlier "Z-Image converges" conclusion came from a stored output that was noise.
 - **Norm/bias uploads bypassed the spill arenas.** `out_norm`, per-head qk-norms and attention
   biases called `G.paramArena.alloc()` directly, which caps at the 2 GiB primary arena; a 4.08 GiB
   text encoder filled it and the 10 KB norm upload died with `arena out of memory`. They now go
