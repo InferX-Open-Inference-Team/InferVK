@@ -90,6 +90,25 @@ All notable changes to InferVK. The project is pre-1.0; the format follows
 - README: Z-Image-Turbo is no longer `experimental`; documents the diagnostics table, the
   `ZIMAGE_CAP_IN` prompt-pinning gotcha and the `corr(lat, pred)` sanity check.
 
+## 2026-12-13 (4) — Krea2 flow-matching sampler
+
+### Added
+
+- `krea2::sample()` and `infervk krea2-sample`: prompt -> Qwen3-VL 12-layer taps -> 8-step flow
+  euler -> latent. Sigmas are shifted by 1.15 (`shift*s/(1+(shift-1)*s)`), the timestep handed to
+  the DiT is `sigma*1000`, and there is **no classifier-free guidance** — Krea2-Turbo is
+  step-distilled, so the negative branch is never evaluated rather than merely weighted to 1.
+  The encoder runs first and is torn down before the DiT loads, because 4.08 GiB + 3.92 GiB does
+  not fit an 8 GB card.
+
+### Known issue
+
+- The two-phase handoff fails on a 16 GB host: the encoder's 4.08 GiB device-local mirror is not
+  released before the DiT asks for its 4.2 GiB pool (`OUT_OF_HOST_MEMORY`). Z-Image survives the
+  same pattern only because its Qwen3-4B is 2.4 GB. Candidates: fix the release path in
+  `gpu::gShutdown()`, quantise the encoder to Q6_K/Q4_K_M, or cache the 12 taps to disk so the
+  sampling phase never loads the encoder. See `HANDOVER.md` §24.22.
+
 ## 2026-12-13 (3) — Krea2 SingleStreamDiT, and three dequant/layout bugs
 
 ### Fixed
