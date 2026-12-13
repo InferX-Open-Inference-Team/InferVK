@@ -908,7 +908,6 @@ static int runKrea2Dit(int argc, char** argv) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
         if (a == "--unet" || a == "--dit") unet = next();
-        else if (a == "--cond") condPath = next();
         else if (a == "--latent") latPath = next();
         else if (a == "--out") outPath = next();
         else if (a == "--spv") spv = next();

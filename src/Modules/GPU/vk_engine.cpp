@@ -883,7 +883,17 @@ static VkBuffer createStaging(VkDevice dev, VkPhysicalDevice phys, uint64_t size
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = idx;
     VkDeviceMemory mem = nullptr;
-    VK_CHECK(vkAllocateMemory(dev, &ai, nullptr, &mem));
+    const VkResult ar = vkAllocateMemory(dev, &ai, nullptr, &mem);
+    if (ar != VK_SUCCESS) {
+        // Say how big the request was: under WDDM this is a system-RAM commit failure, and the
+        // size is what tells the caller whether to chunk the transfer or free something first.
+        char msg[320];
+        std::snprintf(msg, sizeof msg, "vulkan: staging buffer of %.1f MB rejected (%s); the driver "
+                                       "mirrors host-visible memory in system RAM",
+                      req.size / 1048576.0, vkResName(ar));
+        vkDestroyBuffer(dev, buf, nullptr);
+        throw OomError(msg);
+    }
     VK_CHECK(vkBindBufferMemory(dev, buf, mem, 0));
     *outMem = mem;
     return buf;  // caller owns both; free the buffer and the memory
@@ -985,21 +995,32 @@ void Engine::uploadNow(BufRef dst, const void* src, uint64_t bytes) {
         copyBuf(dst, slot);
         return;
     }
-    if (bytes > oneCap_) {
+    // One staging buffer the size of the whole tensor doubles that tensor's commit charge for the
+    // duration of the upload, and a 1 GB table then needs 2 GB of system RAM at once. Walk the
+    // copy through a fixed 32 MB window instead: same bytes, a sixteenth of the peak.
+    constexpr uint64_t kSlice = 32ull << 20;
+    if (!oneBuf_ || oneCap_ < kSlice) {
         if (oneBuf_) {
+            if (oneMap_) vkUnmapMemory(dev_, oneMem_);
             vkDestroyBuffer(dev_, oneBuf_, nullptr);
             vkFreeMemory(dev_, oneMem_, nullptr);
             oneBuf_ = VK_NULL_HANDLE;
             oneMem_ = VK_NULL_HANDLE;
             oneMap_ = nullptr;
         }
-        oneCap_ = std::max<uint64_t>(bytes, 16ull << 20);
+        oneCap_ = std::max<uint64_t>(kSlice, 16ull << 20);
         oneBuf_ = createStaging(dev_, phys_, oneCap_, &oneMem_);
         VK_CHECK(vkMapMemory(dev_, oneMem_, 0, VK_WHOLE_SIZE, 0, &oneMap_));
     }
-    std::memcpy(oneMap_, src, (size_t)bytes);
-    VkBufferCopy cp{0, dst.offset, bytes};
-    oneShot([&](VkCommandBuffer cb) { vkCmdCopyBuffer(cb, oneBuf_, dst.buf, 1, &cp); });
+    for (uint64_t off = 0; off < bytes; off += kSlice) {
+        const uint64_t n = std::min(kSlice, bytes - off);
+        std::memcpy(oneMap_, (const char*)src + off, (size_t)n);
+        const uint64_t dstOff = dst.offset + off;
+        oneShot([&](VkCommandBuffer cb) {
+            VkBufferCopy cp{0, dstOff, n};
+            vkCmdCopyBuffer(cb, oneBuf_, dst.buf, 1, &cp);
+        });
+    }
 }
 
 void Engine::ensureDlStaging(uint64_t bytes) {
