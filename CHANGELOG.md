@@ -90,6 +90,34 @@ All notable changes to InferVK. The project is pre-1.0; the format follows
 - README: Z-Image-Turbo is no longer `experimental`; documents the diagnostics table, the
   `ZIMAGE_CAP_IN` prompt-pinning gotcha and the `corr(lat, pred)` sanity check.
 
+## 2026-12-13 — FLUX fp8_scaled, SD1.5 single-file, checksum trap
+
+### Fixed
+
+- **FLUX/Krea `fp8_scaled` checkpoints applied no per-tensor weight scale.** Comfy-Org exports store
+  `<prefix>.weight` as `F8_E4M3` plus `<prefix>.scale_weight` as a scalar F32 multiplier; decoding
+  only the fp8 bytes inflated weights ~1000x and produced a regular lattice. The scale now flows
+  through `Slot.wscale` into `gemm_nt_fp8` (carried in the unused `pad` push-constant).
+- **Single-file SD1.5 checkpoints passed via `--unet` could not resolve.** They were not recognised
+  as full checkpoints and both CLIP-G and `tokenizer_2` were demanded unconditionally. The missing
+  CLIP-G check moved to the arch that actually needs it (SDXL/FLUX) and the tokenizer falls back to
+  the checkpoint's own directory.
+- **`Engine::flushRecorded()`** added as a debug primitive: submit + wait mid-step, then reopen a
+  command buffer on the same arenas, so a GPU fault is attributed to the dispatching kernel.
+
+### Added
+
+- README FLUX.1 / Krea section with a verified command; CLI help now lists `--arch flux`, `--dit`,
+  `--t5`, `--t5-tok`, `--clip-tok`, `--guidance`, `--flow-shift`.
+
+### Notes
+
+- Krea's remaining weak prompt adherence was traced to a **corrupt sparse download**, not code:
+  the downloader marked the file complete while leaving 22% of its bytes as zero holes. After an
+  HTTP-Range repair the checkpoint produces coherent images. HuggingFace now serves a xet-repacked
+  copy whose bytes differ from the recorded LFS SHA256, so verify against the CDN, not a stale hash.
+  See `HANDOVER.md` §24.12–24.14.
+
 ## 2026-12-07
 
 ### Changed
