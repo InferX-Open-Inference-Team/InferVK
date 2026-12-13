@@ -90,6 +90,44 @@ All notable changes to InferVK. The project is pre-1.0; the format follows
 - README: Z-Image-Turbo is no longer `experimental`; documents the diagnostics table, the
   `ZIMAGE_CAP_IN` prompt-pinning gotcha and the `corr(lat, pred)` sanity check.
 
+## 2026-12-13 (3) — Krea2 SingleStreamDiT, and three dequant/layout bugs
+
+### Fixed
+
+- **Q4_0 dequantisation read an interleaved layout.** llama.cpp's `block_q4_0` stores the 16 low
+  nibbles first and the 16 high nibbles after them (value j and j+16 share byte j);
+  `Gguf::readFloat` interleaved them instead, which transposes every 32-value group. Krea2's
+  patch-embedding weight is Q4_0, so its image branch started out wrong.
+- **SwiGLU hidden width in Krea2's text-fusion block** came from the model width (2560) instead of
+  the gate projection's row count (6912), so `silu` only touched the first 37% of the activation.
+- **Layerwise transpose strides** (12-layer axis to feature axis) had source and destination
+  swapped.
+- **`krea2_turbo-q2k-pig.gguf` had an unaligned data section.** Rewriting `general.architecture`
+  from "llama" to "pig" shortened the header by two bytes without moving the tensors, so the data
+  starts at 27838 while `align32(end of tensor table)` is 27840. Every spec-following reader then
+  reads every tensor two bytes off — silently, because the tensor table itself is fine.
+  `tools/gguf_repair_align.py` inserts the missing padding; the repaired file is
+  `krea2_turbo-q2k-pig-fixed.gguf`.
+
+### Added
+
+- **Krea2 SingleStreamDiT** (`src/Modules/Diffusion/Krea2.*`): 28 single-stream blocks with
+  AdaLN-single modulation, GQA 48/12 + per-head QK-norm + sigmoid-gated attention, SwiGLU, 3-axis
+  RoPE (axes [32,48,48], theta 1000), the 2+2 text-fusion blocks and the 12->1 layer projector.
+  Weights stay in GGUF Q2_K and are dequantised inside `gemm_nt_q4k`.
+- `infervk krea2-dit` — one forward pass from a conditioning + latent file, with `KREA2_DUMP`
+  writing every stage for diffing against `tools/krea2_ref.py` (an independent NumPy
+  implementation over the same GGUF).
+- `tools/krea2_ref.py`, `tools/gguf_repair_align.py`.
+
+### Notes
+
+- 4x4 latent (21 tokens) matches the reference over all 28 blocks to `max 2e-5`, `mean 3e-6`.
+  At 273 tokens the divergence is ~1.4% relative: Qwen3-VL's massive activations make the
+  attention logits large, so the softmax is near one-hot and f32 noise can change the dominant key.
+- Still missing before an image: the 8-step euler sampler (flow shift 1.15, cfg 1) and the
+  Qwen-Image 3D VAE decoder.
+
 ## 2026-12-13 (2) — Krea2 text encoder, and the qwen3 attention row-width bug
 
 ### Fixed
