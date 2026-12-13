@@ -291,6 +291,37 @@ with `pred_rms` flat around 1.4 → 1.1. A run that stays strongly positive from
 Note that the 3.9 GB transformer cannot share the device with the 2.4 GB Qwen encoder, so the two load in
 sequence; the peak is the larger of the two, not the sum.
 
+### FLUX.1 / FLUX.1-Krea
+
+`--arch flux` (arch 3) runs FLUX.1-dev and its finetunes (e.g. FLUX.1-Krea) as a joint-attention DiT:
+19 double blocks + 38 single blocks, T5-XXL + CLIP-L conditioning, and the shared 16-channel Flux AE.
+Supply the five components explicitly (the DiT flag alone also selects this arch):
+
+```bash
+build/infervk.exe image --arch flux \
+  --dit   E:/ofc-data/flux1/dit-fp8-00001-of-00004.safetensors \
+  --t5    E:/ofc-data/flux1/t5-fp8-00001-of-00002.safetensors \
+  --t5-tok E:/sdvkmodel/tokenizers/t5xxl/spiece.model \
+  --te1   E:/ofc-data/flux1/clip-bf16.safetensors \
+  --clip-tok E:/sdvkmodel/tokenizers/tokenizer \
+  --vae   E:/ofc-data/flux1/ae-bf16.safetensors \
+  --prompt "a red sports car on a mountain road, sunlight, high detail" \
+  --size 512 --steps 8 --cfg 1 --guidance 3.5 --seed 7 \
+  --spv build/shaders --out output/flux.png
+```
+
+- `--guidance` is the distilled guidance embedding (default 3.5); leave `--cfg 1` so no second
+  transformer pass is run. Sharded `-of-0000N` DiT/T5 files are collected automatically.
+- Both the plain diffusers `F8_E4M3` export and the Comfy-Org `fp8_scaled` export work. For the latter
+  the engine applies each tensor's `<prefix>.scale_weight` multiplier during the GEMM, so Krea weights
+  land at the same magnitude as ordinary FLUX weights.
+- **Use verified, complete checkpoints.** A downloader that pre-allocates the file and marks it
+  complete while leaving unwritten ranges as zeros produces silent garbage (a regular lattice before
+  scale correction, noise after). Verify the SHA256 of any `fp8_scaled` download before trusting its
+  output; a single all-zero `txt_in` / `time_in` weight is enough to ruin every image.
+- At 512² / 8 steps this takes ~290 s on an RX 580 (about 34 s/step): 11.9 GB of fp8 weights cannot
+  fit in 8 GB of VRAM, so the DiT streams them from disk each step. Expect similar steps for Krea.
+
 ## Text generation (`infervk lm`)
 
 `infervk lm` (the `infervk-lm` backend) runs GGUF language models through the same engine. Weights stay in their file quantisation
