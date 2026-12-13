@@ -831,7 +831,7 @@ static int runKrea2Te(int argc, char** argv) {
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
         if (a == "--qwen" || a == "--te") te = next();
         else if (a == "--prompt") prompt = next();
-        else if (a == "--out") out = next();
+        else if (a == "--out" || a == "--taps") out = next();
         else if (a == "--ids") idsFile = next();
         else if (a == "--spv") spv = next();
         else {
@@ -961,8 +961,10 @@ static int runKrea2Dit(int argc, char** argv) {
 }
 
 // Krea2 text->latent harness: prompt -> Qwen3-VL taps -> 8-step flow euler -> latent file.
+// With --taps the encoder is not loaded at all: the 4.08 GiB text encoder and the 4.2 GiB DiT
+// cannot coexist on an 8 GB card, and keeping them in separate processes is the reliable split.
 static int runKrea2Sample(int argc, char** argv) {
-    std::string unet, te, prompt, out, spv = "shaders";
+    std::string unet, te, prompt, out, taps, spv = "shaders";
     int hw[2] = {0, 0}, steps = 8;
     float shift = 1.15f;
     unsigned seed = 1234;
@@ -971,6 +973,7 @@ static int runKrea2Sample(int argc, char** argv) {
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
         if (a == "--unet" || a == "--dit") unet = next();
         else if (a == "--qwen" || a == "--te") te = next();
+        else if (a == "--taps") taps = next();
         else if (a == "--prompt") prompt = next();
         else if (a == "--out") out = next();
         else if (a == "--spv") spv = next();
@@ -985,13 +988,26 @@ static int runKrea2Sample(int argc, char** argv) {
             return 2;
         }
     }
-    if (unet.empty() || te.empty() || prompt.empty() || !hw[0] || !hw[1]) {
-        std::printf("error: krea2-sample needs --unet <pig.gguf> --qwen <te.gguf> --prompt \"...\" --hw H W\n");
+    if (unet.empty() || !hw[0] || !hw[1]) {
+        std::printf("error: krea2-sample needs --unet <pig.gguf> --hw H W\n");
+        return 2;
+    }
+    if (taps.empty() && (te.empty() || prompt.empty())) {
+        std::printf("error: krea2-sample needs --taps <f.f32> (from krea2-te --out) "
+                    "or --qwen <te.gguf> --prompt \"...\"\n");
         return 2;
     }
     std::string err;
     std::vector<float> cond;
-    {
+    if (!taps.empty()) {
+        bool okc = false;
+        cond = readF32File(taps, okc);
+        if (!okc || cond.empty() || cond.size() % 30720) {
+            std::printf("error: %s is not a (seq,12*2560) taps file\n", taps.c_str());
+            return 1;
+        }
+        std::printf("taps: %zu tokens x 12 taps from %s\n", cond.size() / 30720, taps.c_str());
+    } else {
         ofc::lm::LmModel model;
         ofc::lm::LmModel::Options lo;
         lo.ctx = 1024;
@@ -1009,8 +1025,8 @@ static int runKrea2Sample(int argc, char** argv) {
         std::printf("text: %d tokens x %d taps\n", tc.seq, ofc::krea2::kTapCount);
         cond = tc.hidden;
         // The 4.08 GiB encoder and the 3.92 GiB DiT cannot coexist on an 8 GB card.
+        ofc::gpu::gShutdown();
     }
-    ofc::gpu::gShutdown();
     std::vector<float> lat;
     const auto t0 = std::chrono::steady_clock::now();
     if (!ofc::krea2::sample(unet, spv, cond, (int)(cond.size() / 30720), hw[0], hw[1], steps, shift, seed, lat, err)) {

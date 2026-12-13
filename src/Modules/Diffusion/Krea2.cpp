@@ -383,12 +383,10 @@ struct Dit {
         ew2(pre, pre, preshift, T, C, 0, false, true);
 
         if (probe) dumpStage("b0_pre", pre, n);
-        if (probe) dumpStage("b0_pre", pre, n);
         BufRef q = linearB(tr, pre, prefix + ".attn.wq", T, false);
         BufRef k = linearB(tr, pre, prefix + ".attn.wk", T, false);
         BufRef v = linearB(tr, pre, prefix + ".attn.wv", T, false);
         BufRef g = linearB(tr, pre, prefix + ".attn.gate", T, false);
-        if (probe) dumpStage("b0_q", q, n);
         if (probe) dumpStage("b0_q", q, n);
         rmsnorm(q, tr.get(prefix + ".attn.qknorm.qnorm.scale").buf, q, T * heads, hd);
         rmsnorm(k, tr.get(prefix + ".attn.qknorm.knorm.scale").buf, k, T * kvheads, hd);
@@ -440,19 +438,43 @@ std::vector<float> timestepEmbedding(float t, int dim) {
 
 }  // namespace
 
-bool ditForward(const std::string& ditGguf, const std::string& spvDir, const std::vector<float>& cond,
-                int condSeq, const std::vector<float>& latent, int h, int w, float timestep,
-                std::vector<float>& out, std::string& err) {
-    constexpr uint32_t C = 6144, TXTD = 2560, TXTL = 12, PATCH = 2, CH = 16;
+// ---------------------------------------------------------------- one session
+
+namespace {
+
+// A sampling session keeps the DiT resident for the whole run. The earlier shape called
+// ditForward() once per step, which tore the device down and re-committed the 4.2 GB weight pool
+// eight times per image; that second commit is also what failed right after the 4.08 GiB text
+// encoder had run in the same process (WDDM mirrors every device-local buffer in system RAM).
+struct Session {
+    Dit d;
+    std::vector<uint32_t> auxHost;  // rope position table, 4 uints per token
+    BufRef tx;                      // (seq, 6144) text stream; timestep-independent, computed once
+    BufRef outStage;                // (T, 64) read-back staging; the scratch arena survives beginStep()
+    bool ready = false;
+
+    bool begin(const std::string& ditGguf, const std::string& spvDir, const std::vector<float>& cond,
+               int condSeq, int h, int w, std::string& err);
+    bool forward(float timestep, const std::vector<float>& latent, std::vector<float>& out, std::string& err);
+    void close() {
+        if (!ready) return;
+        ready = false;
+        d.tr.w.clear();
+        gpu::gShutdown();
+    }
+};
+
+// Opens the GGUF, brings the device up, loads the weights once and runs the text tower once.
+bool Session::begin(const std::string& ditGguf, const std::string& spvDir, const std::vector<float>& cond,
+                     int condSeq, int h, int w, std::string& err) {
+    constexpr uint32_t C = 6144, TXTD = 2560, TXTL = 12, PATCH = 2;
     try {
         if (condSeq <= 0 || cond.size() != (size_t)condSeq * TXTL * TXTD)
             fail("conditioning is not (seq, 12*2560)");
         if (h % PATCH || w % PATCH) fail("latent grid must be divisible by the patch size");
-        if (latent.size() != (size_t)CH * h * w) fail("latent is not (16,h,w)");
         const uint32_t hh = h / PATCH, ww = w / PATCH;
         const uint32_t imgTok = hh * ww;
 
-        Dit d;
         d.seq = (uint32_t)condSeq;
         d.h = hh;
         d.w = ww;
@@ -465,55 +487,100 @@ bool ditForward(const std::string& ditGguf, const std::string& spvDir, const std
         // Keep the step/scratch arenas modest: under WDDM every device-local buffer is mirrored in
         // system RAM, so an oversized arena fails to commit even when VRAM is free.
         G.stepBytes = (uint64_t)(std::getenv("KREA2_STEP_MB") ? std::atoi(std::getenv("KREA2_STEP_MB")) : 256) << 20;
-        G.scratchBytes = (uint64_t)(std::getenv("KREA2_SCRATCH_MB") ? std::atoi(std::getenv("KREA2_SCRATCH_MB")) : 96) << 20;
+
+        // tx and outStage live in the scratch arena (beginStep() only resets step/staging), so the
+        // scratch arena has to be at least large enough to hold both.
+        const uint64_t txBytes = align256((uint64_t)d.seq * C * 4);
+        const uint64_t outBytes = align256((uint64_t)d.T * 64 * 4);
+        uint64_t scr = (uint64_t)(std::getenv("KREA2_SCRATCH_MB") ? std::atoi(std::getenv("KREA2_SCRATCH_MB")) : 96) << 20;
+        if (scr < txBytes + outBytes + (8ull << 20)) scr = txBytes + outBytes + (8ull << 20);
+        G.scratchBytes = scr;
+
         gpu::gInit(spvDir);
+        ready = true;  // from here on close() may tear the device down
         d.tr.loadAll();
+        tx = gpu::gScratchAlloc(txBytes);
+        outStage = gpu::gScratchAlloc(outBytes);
 
         const uint32_t T = d.T;
         G.eng.beginStep();
 
-        // ---- text tower
+        // ---- text tower (timestep-independent: run once, keep the result for every step)
         BufRef ctx = allocF((uint64_t)d.seq * TXTL * TXTD);
         upload(ctx, cond.data(), cond.size() * 4);
         TfDbg dbg{&Dit::tfDumpThunk, &d};
-        BufRef tx = tfBlock(d.tr, ctx, "txtfusion.layerwise_blocks.0", d.seq, TXTL, TXTD, 20, &dbg);
-        d.dumpStage("01_lw0", tx, (uint64_t)d.seq * TXTL * TXTD);
-        tx = tfBlock(d.tr, tx, "txtfusion.layerwise_blocks.1", d.seq, TXTL, TXTD, 20);
-        d.dumpStage("01_lw1", tx, (uint64_t)d.seq * TXTL * TXTD);
+        BufRef tt = tfBlock(d.tr, ctx, "txtfusion.layerwise_blocks.0", d.seq, TXTL, TXTD, 20, &dbg);
+        d.dumpStage("01_lw0", tt, (uint64_t)d.seq * TXTL * TXTD);
+        tt = tfBlock(d.tr, tt, "txtfusion.layerwise_blocks.1", d.seq, TXTL, TXTD, 20);
+        d.dumpStage("01_lw1", tt, (uint64_t)d.seq * TXTL * TXTD);
 
         // rearrange (seq, 12, 2560) -> (seq, 2560, 12), then the 12->1 projector
         {
             BufRef t2 = allocF((uint64_t)d.seq * TXTL * TXTD);
             // (seq, n=12, d=2560) -> (seq, d=2560, n=12): the innermost axis becomes n, so its
             // destination stride is 1 and its source stride is the source row length (2560).
-            copyNd(t2, tx, TXTL, TXTD, 1, d.seq, 1, TXTL, 0, TXTD * TXTL, TXTD, 1, 0, TXTD * TXTL);
+            copyNd(t2, tt, TXTL, TXTD, 1, d.seq, 1, TXTL, 0, TXTD * TXTL, TXTD, 1, 0, TXTD * TXTL);
             BufRef proj = d.tr.get("txtfusion.projector.weight").buf;
             BufRef t3 = allocF((uint64_t)d.seq * TXTD);
             gemmF32(t2, proj, t3, TXTD, 1, TXTL, d.seq, TXTD * TXTL, 0, TXTD);
-            tx = t3;
-            d.dumpStage("01_proj", tx, (uint64_t)d.seq * TXTD);
+            tt = t3;
+            d.dumpStage("01_proj", tt, (uint64_t)d.seq * TXTD);
         }
-        tx = tfBlock(d.tr, tx, "txtfusion.refiner_blocks.0", 1, d.seq, TXTD, 20);
-        d.dumpStage("01_rf0", tx, (uint64_t)d.seq * TXTD);
-        tx = tfBlock(d.tr, tx, "txtfusion.refiner_blocks.1", 1, d.seq, TXTD, 20);
-        d.dumpStage("01_rf1", tx, (uint64_t)d.seq * TXTD);
-        d.dumpStage("01_txtfusion", tx, (uint64_t)d.seq * TXTD);
+        tt = tfBlock(d.tr, tt, "txtfusion.refiner_blocks.0", 1, d.seq, TXTD, 20);
+        d.dumpStage("01_rf0", tt, (uint64_t)d.seq * TXTD);
+        tt = tfBlock(d.tr, tt, "txtfusion.refiner_blocks.1", 1, d.seq, TXTD, 20);
+        d.dumpStage("01_rf1", tt, (uint64_t)d.seq * TXTD);
+        d.dumpStage("01_txtfusion", tt, (uint64_t)d.seq * TXTD);
 
         // ---- txtmlp: RMSNorm(2560) -> 2560->6144 -> GELU -> 6144->6144
         {
             BufRef xn = allocF((uint64_t)d.seq * TXTD);
-            rmsnorm(tx, d.tr.get("txtmlp.0.scale").buf, xn, d.seq, TXTD);
+            rmsnorm(tt, d.tr.get("txtmlp.0.scale").buf, xn, d.seq, TXTD);
             BufRef y = linearB(d.tr, xn, "txtmlp.1", d.seq, true);
             unary(y, y, d.seq * C, 0);
             y = linearB(d.tr, y, "txtmlp.3", d.seq, true);
-            tx = y;
+            tt = y;
         }
-        d.dumpStage("02_txtmlp", tx, (uint64_t)d.seq * C);
+        d.dumpStage("02_txtmlp", tt, (uint64_t)d.seq * C);
+        copyF(tx, tt, (uint64_t)d.seq * C);
+
+        // ---- rope aux table: text tokens sit at the origin, image tokens carry (0, row, col)
+        auxHost.assign((size_t)T * 4, 0);
+        for (uint32_t i = 0; i < imgTok; i++) {
+            auxHost[((size_t)d.seq + i) * 4 + 2] = i / ww;  // axis 1 = row
+            auxHost[((size_t)d.seq + i) * 4 + 3] = i % ww;  // axis 2 = col
+        }
+
+        G.eng.endStep();
+        G.eng.waitStep();
+        d.flushDumps();
+        return true;
+    } catch (const std::exception& ex) {
+        err = ex.what();
+        close();
+        return false;
+    }
+}
+
+// One denoising step: latent (16,h,w) + timestep -> velocity (16,h,w). Reuses the resident weights
+// and the cached text stream; only the timestep tower, the patchify and the 28 blocks run here.
+bool Session::forward(float timestep, const std::vector<float>& latent, std::vector<float>& out,
+                      std::string& err) {
+    constexpr uint32_t C = 6144, PATCH = 2, CH = 16;
+    try {
+        if (!ready) fail("sampling session is not open");
+        if (latent.size() != (size_t)CH * d.h * PATCH * d.w * PATCH) fail("latent is not (16,2h,2w)");
+        const uint32_t T = d.T, h = d.h * PATCH, w = d.w * PATCH, hh = d.h, ww = d.w;
+        const uint32_t imgTok = hh * ww;
+
+        G.eng.beginStep();
+
+        BufRef x = allocF((uint64_t)T * C);
+        copyF(x, tx, (uint64_t)d.seq * C);
 
         // ---- image tower: patchify 2x2 -> Linear(64,6144)
-        BufRef img = allocF((uint64_t)imgTok * C);
-        // Patchify is a host-side gather: (ch, hh, patch, ww, patch) -> (hh*ww, ch*patch*patch).
         {
+            // Patchify is a host-side gather: (ch, hh, patch, ww, patch) -> (hh*ww, ch*patch*patch).
             std::vector<float> pf((size_t)imgTok * CH * PATCH * PATCH);
             for (uint32_t yy = 0; yy < hh; yy++)
                 for (uint32_t xx = 0; xx < ww; xx++)
@@ -524,11 +591,13 @@ bool ditForward(const std::string& ditGguf, const std::string& spvDir, const std
                                     latent[((size_t)c * h + (yy * PATCH + py)) * w + (xx * PATCH + px)];
             BufRef pfd = allocF(pf.size());
             upload(pfd, pf.data(), pf.size() * 4);
-            img = linearB(d.tr, pfd, "first", imgTok, true);
+            BufRef imgTok2 = linearB(d.tr, pfd, "first", imgTok, true);
+            d.dumpStage("03_first", imgTok2, (uint64_t)imgTok * C);
+            copyF(viewBytes(x, (uint64_t)d.seq * C * 4), imgTok2, (uint64_t)imgTok * C);
         }
-        d.dumpStage("03_first", img, (uint64_t)imgTok * C);
+        d.dumpStage("05_combined", x, (uint64_t)T * C);
 
-        // ---- timestep tower
+        // ---- timestep tower (per step)
         std::vector<float> teHost = timestepEmbedding(timestep, 256);
         BufRef te = allocF(256);
         upload(te, teHost.data(), teHost.size() * 4);
@@ -540,26 +609,12 @@ bool ditForward(const std::string& ditGguf, const std::string& spvDir, const std
         BufRef tvec = linearB(d.tr, tgel, "tproj.1", 1, true);
         d.dumpStage("04_tvec", tvec, 6 * (uint64_t)C);
 
-        // ---- combined stream + rope table
-        BufRef x = allocF((uint64_t)T * C);
-        copyF(x, tx, (uint64_t)d.seq * C);
-        copyF(viewBytes(x, (uint64_t)d.seq * C * 4), img, (uint64_t)imgTok * C);
-        d.dumpStage("05_combined", x, (uint64_t)T * C);
-
-        {
-            std::vector<uint32_t> auxHost((size_t)T * 4, 0);
-            for (uint32_t i = 0; i < imgTok; i++) {
-                auxHost[((size_t)d.seq + i) * 4 + 2] = i / ww;  // axis 1 = row
-                auxHost[((size_t)d.seq + i) * 4 + 3] = i % ww;  // axis 2 = col
-            }
-            d.aux = allocF((uint64_t)T * 4);
-            upload(d.aux, auxHost.data(), auxHost.size() * 4);
-        }
+        d.aux = allocF((uint64_t)T * 4);
+        upload(d.aux, auxHost.data(), auxHost.size() * 4);
 
         // ---- 28 single-stream blocks
         for (uint32_t i = 0; i < 28; i++) {
             const uint64_t mark = G.eng.stepArena().used();
-            d.probe = (i == 0 && !d.dump.empty());
             d.probe = (i == 0 && !d.dump.empty());
             BufRef y = d.block(x, tvec, i, "blocks." + std::to_string(i));
             copyF(x, y, (uint64_t)T * C);
@@ -587,17 +642,16 @@ bool ditForward(const std::string& ditGguf, const std::string& spvDir, const std
         BufRef fin = linearB(d.tr, xn, "last.linear", T, true);
         d.dumpStage("06_last", fin, (uint64_t)T * 64);
 
-        // ---- unpatchify (host-side gather, mirroring the patchify above). The read-back must
-        // happen after waitStep(), so `fin` is staged into a persistent buffer first.
-        BufRef finStage = gpu::allocParam(align256((uint64_t)T * 64 * 4));
-        copyF(finStage, fin, (uint64_t)T * 64);
+        // ---- unpatchify. The read-back must happen after waitStep(), so `fin` is staged into a
+        // buffer that survives the step teardown.
+        copyF(outStage, fin, (uint64_t)T * 64);
 
         G.eng.endStep();
         G.eng.waitStep();
         d.flushDumps();
 
         std::vector<float> finHost((size_t)T * 64);
-        download(finStage, finHost.data(), finHost.size() * 4);
+        download(outStage, finHost.data(), finHost.size() * 4);
         out.assign((size_t)CH * h * w, 0.0f);
         for (uint32_t yy = 0; yy < hh; yy++)
             for (uint32_t xx = 0; xx < ww; xx++)
@@ -606,16 +660,24 @@ bool ditForward(const std::string& ditGguf, const std::string& spvDir, const std
                         for (uint32_t px = 0; px < PATCH; px++)
                             out[((size_t)c * h + (yy * PATCH + py)) * w + (xx * PATCH + px)] =
                                 finHost[((size_t)d.seq + yy * ww + xx) * 64 + (c * PATCH + py) * PATCH + px];
-        gpu::gShutdown();
         return true;
     } catch (const std::exception& ex) {
         err = ex.what();
-        try {
-            gpu::gShutdown();
-        } catch (...) {
-        }
+        close();
         return false;
     }
+}
+
+}  // namespace
+
+bool ditForward(const std::string& ditGguf, const std::string& spvDir, const std::vector<float>& cond,
+                int condSeq, const std::vector<float>& latent, int h, int w, float timestep,
+                std::vector<float>& out, std::string& err) {
+    Session s;
+    if (!s.begin(ditGguf, spvDir, cond, condSeq, h, w, err)) return false;
+    const bool ok = s.forward(timestep, latent, out, err);
+    s.close();
+    return ok;
 }
 
 // ---------------------------------------------------------------- sampler
@@ -637,14 +699,33 @@ bool sample(const std::string& ditGguf, const std::string& spvDir, const std::ve
         latent.assign((size_t)16 * h * w, 0.0f);
         for (float& v : latent) v = nd(rng);
 
+        // One session for the whole trajectory: the 4.2 GB weight pool commits once instead of
+        // once per step, and the text tower runs a single time.
+        Session s;
+        if (!s.begin(ditGguf, spvDir, cond, condSeq, h, w, err)) return false;
+        const bool verbose = std::getenv("KREA2_DEBUG") != nullptr;
         for (int i = 0; i < steps; i++) {
+            const auto t0 = std::chrono::steady_clock::now();
             std::vector<float> vel;
             // ComfyUI's flow models are driven with timestep = sigma * 1000.
-            if (!ditForward(ditGguf, spvDir, cond, condSeq, latent, h, w, sig[(size_t)i] * 1000.0f, vel, err))
+            if (!s.forward(sig[(size_t)i] * 1000.0f, latent, vel, err)) {
+                s.close();
                 return false;
+            }
             const float d = sig[(size_t)i + 1] - sig[(size_t)i];
-            for (size_t k = 0; k < latent.size(); k++) latent[k] += d * vel[k];
+            for (size_t k = 0; k < latent.size() && k < vel.size(); k++) latent[k] += d * vel[k];
+            if (verbose) {
+                double lr = 0, vr = 0;
+                for (float v : latent) lr += (double)v * v;
+                for (float v : vel) vr += (double)v * v;
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::printf("  step %d/%d sigma %.4f lat_rms %.4f vel_rms %.4f %.0f ms\n", i + 1, steps,
+                            sig[(size_t)i], std::sqrt(lr / (double)latent.size()),
+                            std::sqrt(vr / (double)vel.size()), ms);
+                std::fflush(stdout);
+            }
         }
+        s.close();
         return true;
     } catch (const std::exception& ex) {
         err = ex.what();
