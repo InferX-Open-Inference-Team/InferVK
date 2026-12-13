@@ -703,11 +703,14 @@ std::vector<float> GgufFile::readFloat(const std::string& name, std::string* err
                 const uint8_t* blk = p + b * 18;
                 float d = fp16ToFp32(readU16(blk));
                 const uint8_t* qs = blk + 2;
+                // llama.cpp's block_q4_0 keeps the 16 low nibbles first, then the 16 high
+                // nibbles: value j and value j+16 come from byte j. Interleaving them (lo,hi at
+                // 2j/2j+1) transposes every 32-value group and silently garbles the tensor.
                 for (uint64_t i = 0; i < 16; i++) {
                     int lo = (qs[i] & 0x0F) - 8;
                     int hi = (qs[i] >> 4) - 8;
-                    out[(size_t)(b * 32 + i * 2)] = d * (float)lo;
-                    out[(size_t)(b * 32 + i * 2 + 1)] = d * (float)hi;
+                    out[(size_t)(b * 32 + i)] = d * (float)lo;
+                    out[(size_t)(b * 32 + 16 + i)] = d * (float)hi;
                 }
             }
             return out;

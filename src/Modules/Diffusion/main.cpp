@@ -8,6 +8,7 @@
 #include "Modules/Diffusion/GenParams.hpp"
 #include "Modules/Diffusion/ModelSet.hpp"
 #include "infervk_product.h"
+#include "Modules/Diffusion/Krea2.hpp"
 #include "Modules/Diffusion/Krea2Te.hpp"
 #include "Modules/Diffusion/ThreeD.hpp"
 #include "Modules/GPU/vk_engine.hpp"
@@ -883,6 +884,81 @@ static int runKrea2Te(int argc, char** argv) {
     return 0;
 }
 
+// Krea2 DiT harness: one forward pass from a latent + conditioning file, dumped as f32. This is the
+// numeric entry point used to diff src/Modules/Diffusion/Krea2.cpp against tools/krea2_ref.py.
+static std::vector<float> readF32File(const std::string& path, bool& ok) {
+    ok = false;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return {};
+    std::vector<float> out;
+    float buf[8192];
+    size_t n;
+    while ((n = std::fread(buf, 4, 8192, f)) > 0) out.insert(out.end(), buf, buf + n);
+    ok = std::ferror(f) == 0;
+    std::fclose(f);
+    return out;
+}
+
+static int runKrea2Dit(int argc, char** argv) {
+    std::string unet, condPath, latPath, outPath, spv = "shaders";
+    int hw[2] = {0, 0};
+    float timestep = 1.0f;
+    for (int i = 2; i < argc; i++) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+        if (a == "--unet" || a == "--dit") unet = next();
+        else if (a == "--cond") condPath = next();
+        else if (a == "--latent") latPath = next();
+        else if (a == "--out") outPath = next();
+        else if (a == "--spv") spv = next();
+        else if (a == "--hw") {
+            hw[0] = std::atoi(next().c_str());
+            hw[1] = std::atoi(next().c_str());
+        } else if (a == "--timestep") timestep = (float)std::atof(next().c_str());
+        else {
+            std::printf("error: unknown option %s\n", a.c_str());
+            return 2;
+        }
+    }
+    if (unet.empty() || condPath.empty() || latPath.empty() || !hw[0] || !hw[1]) {
+        std::printf("error: krea2-dit needs --unet <pig.gguf> --cond <f.f32> --latent <f.f32> --hw H W\n");
+        return 2;
+    }
+    bool okc = false, okl = false;
+    std::vector<float> cond = readF32File(condPath, okc);
+    std::vector<float> lat = readF32File(latPath, okl);
+    if (!okc || cond.empty() || cond.size() % 30720) {
+        std::printf("error: %s is not a (seq,12*2560) conditioning file\n", condPath.c_str());
+        return 1;
+    }
+    if (!okl || lat.size() != (size_t)16 * hw[0] * hw[1]) {
+        std::printf("error: %s is not a (16,%d,%d) latent\n", latPath.c_str(), hw[0], hw[1]);
+        return 1;
+    }
+    const int seq = (int)(cond.size() / 30720);
+    std::vector<float> out;
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!ofc::krea2::ditForward(unet, spv, cond, seq, lat, hw[0], hw[1], timestep, out, err)) {
+        std::printf("error: %s\n", err.c_str());
+        return 1;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    double rms = 0;
+    for (float v : out) rms += (double)v * v;
+    rms = std::sqrt(rms / (double)out.size());
+    std::printf("krea2-dit: %d text + %d image tokens, %.0f ms, out rms %.4f\n", seq,
+                (hw[0] / 2) * (hw[1] / 2), ms, rms);
+    if (!outPath.empty()) {
+        if (FILE* f = std::fopen(outPath.c_str(), "wb")) {
+            std::fwrite(out.data(), 4, out.size(), f);
+            std::fclose(f);
+            std::printf("  wrote %zu floats to %s\n", out.size(), outPath.c_str());
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     ofc::enableUtf8Console();
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -902,6 +978,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (sub == "krea2-te") return runKrea2Te(argc, argv);
+        if (sub == "krea2-dit") return runKrea2Dit(argc, argv);
         if (sub == "lm" || sub == "audio" || sub == "server" || sub == "3d") {
             const std::string dir = selfDir();
             const std::string exe =
