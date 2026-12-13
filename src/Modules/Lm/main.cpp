@@ -9,6 +9,8 @@
 #include "Modules/Model/Gguf.hpp"
 
 #include <chrono>
+#include <fstream>
+#include <sstream>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +47,10 @@ void usage() {
         "  --tokenize <text>  print token ids for <text> and exit (no GPU work)\n"
         "  --moe-stats        print the expert histogram after generation\n"
         "  --logits <file>    write the prompt-end logits as f32 and exit (numeric check)\n"
+        "  --prompt-file <f>  read the prompt from a file (exact bytes, no shell quoting)\n"
+        "  --taps <l0,l1,..>  capture the state entering each listed layer (encoder use)\n"
+        "  --taps-out <file>  with --taps: write (tokens x taps x dim) f32 and exit\n"
+        "  --ids <file>       feed raw token ids (comma/space separated) instead of tokenizing\n"
         "  --spv <dir>        shader directory (auto-discovered, compiled to AppData on first use)\n");
 }
 
@@ -72,7 +78,7 @@ int main(int argc, char** argv) {
     float temp = 0.8f, topP = 0.95f, repeatPenalty = 1.0f;
     int topK = 40, seed = 42;
     bool chat = false, raw = false, info = false, stats = false, stream = false, noBos = false, check = false;
-    std::string tokenize, logitsOut;
+    std::string tokenize, logitsOut, promptFile, tapsSpec, tapsOut, idsFile;
 
     auto need = [&](int& i, const char* flag) -> std::string {
         if (i + 1 >= argc) {
@@ -128,6 +134,14 @@ int main(int argc, char** argv) {
             stats = true;
         } else if (a == "--logits") {
             logitsOut = need(i, "--logits");
+        } else if (a == "--prompt-file") {
+            promptFile = need(i, "--prompt-file");
+        } else if (a == "--taps") {
+            tapsSpec = need(i, "--taps");
+        } else if (a == "--taps-out") {
+            tapsOut = need(i, "--taps-out");
+        } else if (a == "--ids") {
+            idsFile = need(i, "--ids");
         } else if (a == "--spv") {
             spv = need(i, "--spv");
         } else if (!a.empty() && a[0] != '-') {
@@ -141,6 +155,16 @@ int main(int argc, char** argv) {
     if (model.empty()) {
         usage();
         return 2;
+    }
+    if (!promptFile.empty()) {
+        std::ifstream pf(promptFile, std::ios::binary);
+        if (!pf) {
+            std::fprintf(stderr, "infervk-lm: cannot read %s\n", promptFile.c_str());
+            return 2;
+        }
+        std::stringstream ss;
+        ss << pf.rdbuf();
+        prompt = ss.str();
     }
 
     std::string err;
@@ -161,7 +185,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (!tokenize.empty()) {
-            const std::vector<int> ids = tok.encode(tokenize);
+            const std::vector<int> ids = tok.encodeSpecial(tokenize);
             std::printf("%zu tokens:", ids.size());
             for (int id : ids) std::printf(" %d", id);
             std::printf("\n");
@@ -206,7 +230,7 @@ int main(int argc, char** argv) {
         std::printf("all tensors resolved\n");
         return 0;
     }
-    if (prompt.empty()) {
+    if (prompt.empty() && idsFile.empty()) {
         std::fprintf(stderr, "infervk-lm: -p <prompt> is required\n");
         return 2;
     }
@@ -225,7 +249,19 @@ int main(int argc, char** argv) {
     const LmConfig& cfg = model_.config();
 
     std::vector<int> ids;
-    if (chat) {
+    if (!idsFile.empty()) {
+        std::ifstream idf(idsFile);
+        if (!idf) {
+            std::fprintf(stderr, "infervk-lm: cannot read %s\n", idsFile.c_str());
+            return 2;
+        }
+        long v = 0;
+        while (idf >> v) {
+            ids.push_back((int)v);
+            idf.ignore(1, ',');
+        }
+        std::fprintf(stderr, "ids: %zu from %s\n", ids.size(), idsFile.c_str());
+    } else if (chat) {
         auto add = [&](const char* piece) {
             const int id = tok.idOf(piece);
             if (id >= 0) ids.push_back(id);
@@ -249,7 +285,7 @@ int main(int argc, char** argv) {
         for (int id : tok.encode("assistant")) ids.push_back(id);
         for (int id : tok.encode("\n")) ids.push_back(id);
     } else {
-        ids = tok.encode(prompt);
+        ids = tok.encodeSpecial(prompt);
         if (!noBos && (cfg.arch == "llama" || cfg.arch == "mistral" || cfg.arch == "mixtral" || cfg.arch == "gemma3")) {
             if (tok.bosId > 0) ids.insert(ids.begin(), tok.bosId);
         }
@@ -261,6 +297,35 @@ int main(int argc, char** argv) {
     if (!raw) {
         std::fprintf(stderr, "model: %s\n", model_.describe().c_str());
         std::fprintf(stderr, "prompt: %zu tokens, ctx %d\n", ids.size(), cfg.ctxTrain);
+    }
+
+    if (!tapsSpec.empty()) {
+        std::vector<int> taps;
+        for (size_t i = 0; i < tapsSpec.size();) {
+            size_t j = tapsSpec.find(',', i);
+            if (j == std::string::npos) j = tapsSpec.size();
+            taps.push_back(std::atoi(tapsSpec.substr(i, j - i).c_str()));
+            i = j + 1;
+        }
+        std::vector<float> hs;
+        int tpos = 0;
+        if (!model_.evalTaps(ids, tpos, taps, hs, err)) {
+            std::fprintf(stderr, "infervk-lm: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "taps: %zu tokens x %zu taps x %d dim, %.1f ms\n", ids.size(), taps.size(), cfg.dim,
+                     model_.lastMs());
+        if (!tapsOut.empty()) {
+            if (FILE* f = std::fopen(tapsOut.c_str(), "wb")) {
+                std::fwrite(hs.data(), 4, hs.size(), f);
+                std::fclose(f);
+                std::fprintf(stderr, "wrote %zu floats to %s\n", hs.size(), tapsOut.c_str());
+            } else {
+                std::fprintf(stderr, "infervk-lm: cannot write %s\n", tapsOut.c_str());
+                return 1;
+            }
+        }
+        return 0;
     }
 
     std::vector<float> logits;

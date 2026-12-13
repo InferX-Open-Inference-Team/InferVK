@@ -30,6 +30,14 @@ public:
     // Transformers records layer outputs (not the final norm), so hidden_states[-2] is the state
     // before the last decoder layer. Used by diffusion text conditioning (Z-Image, MOSS).
     bool evalHidden(const std::vector<int>& ids, int& pos, std::vector<float>& hidden, std::string& err);
+    // Multi-tap encoder use: return the state *entering* layer `taps[k]` for every token, i.e.
+    // hidden_states[tap] in the Transformers tuple where hidden_states[0] is the embedding output.
+    // This is exactly what ComfyUI records for a `layer=[...]` tap list (it appends x before
+    // running layer i, and the "explicit taps read the raw last layer output" path is not hit
+    // because Krea2's taps stop at nLayer-1).
+    // Layout: out[(row * taps.size() + k) * dim + i], row = token index.
+    bool evalTaps(const std::vector<int>& ids, int& pos, const std::vector<int>& taps,
+                  std::vector<float>& out, std::string& err);
     void reset() { implPos_ = 0; }
     const LmConfig& config() const;
     const LmTokenizer& tokenizer() const;

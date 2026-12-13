@@ -128,7 +128,45 @@ bool LmTokenizer::load(const GgufFile& g, std::string& err) {
     eosId = (int)g.getU64("tokenizer.ggml.eos_token_id", 0);
     bosId = (int)g.getU64("tokenizer.ggml.bos_token_id", 0);
     imEndId = idOf("<|im_end|>");
+    specials_.clear();
+    if (const GgufMeta* tt = g.meta("tokenizer.ggml.token_type")) {
+        const size_t n = std::min(tt->u64s.size(), tokens_.size());
+        for (size_t i = 0; i < n; i++)
+            if (tt->u64s[i] == 3 && !tokens_[i].empty()) specials_.push_back({tokens_[i], (int)i});
+        std::sort(specials_.begin(), specials_.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    }
     return true;
+}
+
+std::vector<int> LmTokenizer::encodeSpecial(const std::string& text) const {
+    if (specials_.empty()) return encode(text);
+    std::vector<int> out;
+    std::string pending;
+    size_t at = 0;
+    auto flush = [&]() {
+        if (pending.empty()) return;
+        std::vector<int> c = encode(pending);
+        out.insert(out.end(), c.begin(), c.end());
+        pending.clear();
+    };
+    while (at < text.size()) {
+        const std::pair<std::string, int>* hit = nullptr;
+        for (const auto& s : specials_)
+            if (text.compare(at, s.first.size(), s.first) == 0) {
+                hit = &s;
+                break;
+            }
+        if (hit) {
+            flush();
+            out.push_back(hit->second);
+            at += hit->first.size();
+        } else {
+            pending.push_back(text[at++]);
+        }
+    }
+    flush();
+    return out;
 }
 
 int LmTokenizer::find(const std::string& piece) const {

@@ -90,6 +90,50 @@ All notable changes to InferVK. The project is pre-1.0; the format follows
 - README: Z-Image-Turbo is no longer `experimental`; documents the diagnostics table, the
   `ZIMAGE_CAP_IN` prompt-pinning gotcha and the `corr(lat, pred)` sanity check.
 
+## 2026-12-13 (2) — Krea2 text encoder, and the qwen3 attention row-width bug
+
+### Fixed
+
+- **qwen3 attention wrote past the end of every row.** `qb`/`attn` were allocated and strided by
+  `dim`, but qwen3's q width is `n_head * head_dim` — 4096 for Qwen3-4B against `dim` 2560. The
+  q projection, RoPE and the attention output all ran with a 2560-float row stride, so 1536 values
+  per row spilled into the next row and `o_proj` read a mixture of two tokens. Qwen2/LLaMA have
+  `n_head * head_dim == dim`, which is why this stayed hidden; **Z-Image's text conditioning has
+  been numerically wrong since it landed**. The attention scratch is now sized by the q width and
+  every stride follows it (`QD == dim` reproduces the old behaviour exactly for other arches).
+  Against a torch reference the layer-2..5 hidden states went from `max 1.6..6.4` to `max 1.3e-4`,
+  `mean 7.5e-7`.
+- **Norm/bias uploads bypassed the spill arenas.** `out_norm`, per-head qk-norms and attention
+  biases called `G.paramArena.alloc()` directly, which caps at the 2 GiB primary arena; a 4.08 GiB
+  text encoder filled it and the 10 KB norm upload died with `arena out of memory`. They now go
+  through `gpu::allocParam()` like every other tensor.
+- **`<|im_start|>` was spelled out by the BPE.** ChatML prompts tokenized to 78 pieces instead of
+  51. `LmTokenizer::encodeSpecial()` splits literal control tokens (`token_type == 3`) out before
+  the BPE and matches HuggingFace token-for-token.
+
+### Added
+
+- **Krea2 text conditioning** (`src/Modules/Diffusion/Krea2Te.*`): Qwen3-VL-4B with the 12-layer
+  hidden tap ComfyUI uses (`hidden_states[2,5,...,35]` = the state *entering* each layer), Krea2's
+  system template, and the system+user prefix strip. 17 tokens x 12 taps x 2560 in 593 ms.
+- `LmModel::evalTaps()` — multi-layer hidden capture (`evalHidden` is unchanged).
+- `tools/krea2_te_convert.py` converts ComfyUI's fp8-scaled Qwen3-VL-4B safetensors into a qwen3
+  GGUF (Q8_0, visual tower dropped): 5.24 GB fp8 -> 4.08 GiB, 398 tensors. The fp8 decode matches
+  `torch.float8_e4m3fn` for all 256 byte values. Note the `weight_scale` there is **per-tensor**,
+  not block-scaled as previously assumed.
+- `tools/krea2_te_ref.py` — torch CPU reference that reads the *same* GGUF, so the comparison
+  isolates the forward implementation from quantization.
+- `infervk krea2-te --qwen <te.gguf> --prompt "..."` plus `--prompt-file`, `--ids`, `--taps`,
+  `--taps-out` on `infervk-lm`.
+
+### Notes
+
+- Text-only Qwen3-VL needs no M-RoPE: with identical positions on all three axes, `mrope_interleaved`
+  reproduces plain 1-D RoPE bit-for-bit (verified over every hidden state).
+- Chunked prefill is bit-exact against a single pass (chunk 5 vs 64, all states `max diff 0`).
+- Validation covers layers 0-5 against torch; layers 6-35 are the same loop body and are covered by
+  the converter's per-layer shape assertions plus a full 398-tensor upload. See `HANDOVER.md` §24.20.
+
 ## 2026-12-13 — FLUX fp8_scaled, SD1.5 single-file, checksum trap
 
 ### Fixed

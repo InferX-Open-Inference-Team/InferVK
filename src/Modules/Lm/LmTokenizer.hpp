@@ -16,6 +16,10 @@ class LmTokenizer {
 public:
     bool load(const GgufFile& g, std::string& err);
     std::vector<int> encode(const std::string& text) const;
+    // Same as encode(), but literal occurrences of control tokens (GGUF token_type == 3, e.g.
+    // "<|im_start|>") are emitted as their own ids instead of being fed through the BPE. ChatML
+    // prompts must go through this: the BPE would otherwise spell "<|im_start|>" out as 8 pieces.
+    std::vector<int> encodeSpecial(const std::string& text) const;
     std::string decode(const std::vector<int>& ids) const;
     std::string decodeOne(int id) const;
     int find(const std::string& piece) const;
@@ -33,6 +37,7 @@ private:
     std::unordered_map<uint32_t, std::string> byteToChar_;
     std::unordered_map<uint32_t, uint32_t> charToByte_;
     std::vector<float> scores_;
+    std::vector<std::pair<std::string, int>> specials_;  // control tokens, longest first
     bool spm_ = false;
     bool addSpacePrefix_ = true;
 };

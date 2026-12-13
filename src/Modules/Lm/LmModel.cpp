@@ -217,6 +217,7 @@ struct LmModel::Impl {
     std::vector<uint32_t> hostIds;
     std::vector<float> hostWts;
     std::vector<float> logitsHost;
+    std::vector<float> tapTmp;
 
     const GgufTensor* tAt(int i, const char* llama, const char* hf) const {
         if (const GgufTensor* t = gguf.find("blk." + std::to_string(i) + "." + llama + ".weight")) return t;
@@ -388,7 +389,7 @@ struct LmModel::Impl {
     bool plan(std::string& e);
     void allocBuffers();
     bool forward(const int* ids, int m, int pos, bool wantLogits, std::vector<float>* hiddenOut, size_t hiddenOff,
-                 std::string& e);
+                 std::string& e, const std::vector<int>* taps = nullptr, size_t tapRowStride = 0);
     bool attention(int l, int m, int pos);
     bool denseFfn(int l, int m);
     bool moeRoute(int m);
@@ -547,7 +548,9 @@ bool LmModel::Impl::plan(std::string& e) {
         add(L.downE);
     }
     const uint64_t kvBytes = 2ull * (uint64_t)cfg.nLayer * cfg.ctxTrain * cfg.kvDim() * 4;
-    const uint64_t actBytes = (uint64_t)chunk * cfg.dim * 4 * 8 + (uint64_t)chunk * 2 * ffnMax * 4 +
+    const uint64_t qdW = (uint64_t)cfg.nHead * (uint64_t)cfg.hd;
+    const uint64_t wideExtra = qdW > (uint64_t)cfg.dim ? (uint64_t)chunk * (qdW - (uint64_t)cfg.dim) * 4 * 2 : 0;
+    const uint64_t actBytes = (uint64_t)chunk * cfg.dim * 4 * 8 + wideExtra + (uint64_t)chunk * 2 * ffnMax * 4 +
                               (uint64_t)chunk * ffnMax * 4 + (uint64_t)cfg.vocab * 4 +
                               2ull * (uint64_t)cfg.nHead * chunk * cfg.ctxTrain * 4 +
                               2ull * (uint64_t)cfg.ctxTrain * (cfg.ropeDim / 2) * 4 +
@@ -637,10 +640,14 @@ void LmModel::Impl::allocBuffers() {
     gpu::Arena& a = G.scratchArena;
     auto al = [&](uint64_t floats) { return a.alloc(align256(floats * 4)); };
     const int D = cfg.dim;
+    // qb/attn hold one row per token of nHead*head_dim values (q width), which for Qwen3 is
+    // larger than dim (4096 vs 2560). Sizing them by dim made row r's heads 20..31 land inside
+    // row r+1, corrupting the projection input.
+    const int QD = cfg.nHead * cfg.hd;
     x = al((uint64_t)chunk * D);
     xn = al((uint64_t)chunk * D);
-    qb = al((uint64_t)chunk * D);
-    attn = al((uint64_t)chunk * D);
+    qb = al((uint64_t)chunk * std::max(D, QD));
+    attn = al((uint64_t)chunk * std::max(D, QD));
     tmp = al((uint64_t)chunk * D);
     acc = al((uint64_t)chunk * D);
     gateUp = al((uint64_t)chunk * 2 * ffnMax);
@@ -665,8 +672,9 @@ void LmModel::Impl::allocBuffers() {
 bool LmModel::Impl::attention(int l, int m, int pos) {
     Layer& L = layers[(size_t)l];
     const int D = cfg.dim, KV = cfg.kvDim(), H = cfg.nHead, KHV = cfg.nKvHead, HD = cfg.hd;
+    const int QD = H * HD;  // q width; rows of qb/attn are laid out with this stride
     rmsnorm(x, L.inNorm, xn, (uint32_t)m, (uint32_t)D);
-    gemm(L.q, xn, (uint32_t)m, qb, (uint32_t)D, 0, (uint32_t)(H * HD));
+    gemm(L.q, xn, (uint32_t)m, qb, (uint32_t)QD, 0, (uint32_t)QD);
     BufRef kRow = sub(kvLayer(false, l), (uint64_t)pos * KV * 4);
     BufRef vRow = sub(kvLayer(true, l), (uint64_t)pos * KV * 4);
     gemm(L.k, xn, (uint32_t)m, kRow, (uint32_t)KV, 0, (uint32_t)KV);
@@ -681,11 +689,11 @@ bool LmModel::Impl::attention(int l, int m, int pos) {
         rmsnorm(kRow, L.kNorm, kRow, (uint32_t)(m * KHV), (uint32_t)HD);
     }
     const bool local = !cfg.globalLayer(l);
-    rope(qb, m, pos, H, D, local);
+    rope(qb, m, pos, H, QD, local);
     rope(kRow, m, pos, KHV, KV, local);
     {
-        struct PC { uint32_t n; float s; } pc{(uint32_t)(m * D), 1.0f / std::sqrt((float)HD)};
-        G.eng.dispatch("sa_scale", {qb, qb}, &pc, (uint32_t)(((uint64_t)m * D + 255) / 256), 1, 1);
+        struct PC { uint32_t n; float s; } pc{(uint32_t)(m * QD), 1.0f / std::sqrt((float)HD)};
+        G.eng.dispatch("sa_scale", {qb, qb}, &pc, (uint32_t)(((uint64_t)m * QD + 255) / 256), 1, 1);
     }
     const int LEN = pos + m;
     int kStart = 0;
@@ -698,7 +706,7 @@ bool LmModel::Impl::attention(int l, int m, int pos) {
         BufRef qs = sub(qb, (uint64_t)h * HD * 4);
         BufRef ks = sub(kBase, (uint64_t)kvh * HD * 4);
         BufRef sc = sub(scores, (uint64_t)h * m * NK * 4);
-        PushGemm pc{(uint32_t)m, (uint32_t)NK, (uint32_t)HD, 0, 0, 0, 0, 1, (uint32_t)D, (uint32_t)KV, (uint32_t)NK, 0};
+        PushGemm pc{(uint32_t)m, (uint32_t)NK, (uint32_t)HD, 0, 0, 0, 0, 1, (uint32_t)QD, (uint32_t)KV, (uint32_t)NK, 0};
         G.eng.dispatch("gemm_nt", {qs, ks, sc}, &pc, ((uint32_t)NK + 63) / 64, ((uint32_t)m + 63) / 64, 1);
     }
     if (m > 1) {
@@ -716,10 +724,10 @@ bool LmModel::Impl::attention(int l, int m, int pos) {
         BufRef ps = sub(probs, (uint64_t)h * m * NK * 4);
         BufRef vs = sub(vBase, (uint64_t)kvh * HD * 4);
         BufRef as = sub(attn, (uint64_t)h * HD * 4);
-        PushGemm pc{(uint32_t)m, (uint32_t)HD, (uint32_t)NK, 0, 0, 0, 0, 1, (uint32_t)NK, (uint32_t)KV, (uint32_t)D, 0};
+        PushGemm pc{(uint32_t)m, (uint32_t)HD, (uint32_t)NK, 0, 0, 0, 0, 1, (uint32_t)NK, (uint32_t)KV, (uint32_t)QD, 0};
         G.eng.dispatch("gemm_nn", {ps, vs, as}, &pc, ((uint32_t)HD + 63) / 64, ((uint32_t)m + 63) / 64, 1);
     }
-    gemm(L.o, attn, (uint32_t)m, tmp, (uint32_t)D, 0, (uint32_t)D, (uint32_t)D);
+    gemm(L.o, attn, (uint32_t)m, tmp, (uint32_t)D, 0, (uint32_t)D, (uint32_t)QD);
     if (cfg.sandwich && L.postAttnNorm.size) rmsnorm(tmp, L.postAttnNorm, tmp, (uint32_t)m, (uint32_t)D);
     struct PC { uint32_t n; } pc{(uint32_t)(m * D)};
     G.eng.dispatch("add2", {x, x, tmp}, &pc, (uint32_t)(((uint64_t)m * D + 255) / 256), 1, 1);
@@ -833,7 +841,8 @@ bool LmModel::Impl::project(int row) {
 }
 
 bool LmModel::Impl::forward(const int* ids, int m, int pos, bool wantLogits, std::vector<float>* hiddenOut,
-                            size_t hiddenOff, std::string& e) {
+                            size_t hiddenOff, std::string& e, const std::vector<int>* taps,
+                            size_t tapRowStride) {
     const int D = cfg.dim;
     hostF.resize((size_t)((uint64_t)m * D));
     const uint64_t rowBytes = embed.rowBytes;
@@ -860,6 +869,19 @@ bool LmModel::Impl::forward(const int* ids, int m, int pos, bool wantLogits, std
     for (int l = 0; l < cfg.nLayer; l++) {
         Layer& L = layers[(size_t)l];
         try {
+            // Tap capture happens *before* the layer runs: hidden_states[l] in the Transformers
+            // tuple is the input to layer l (= output of layer l-1), which is also what ComfyUI
+            // appends for an explicit `layer=[...]` list.
+            if (taps && hiddenOut) {
+                for (size_t k = 0; k < taps->size(); k++) {
+                    if ((*taps)[k] != l) continue;
+                    G.eng.downloadNow(x, tapTmp.data(), (uint64_t)m * D * 4);
+                    const size_t T = taps->size();
+                    for (int r = 0; r < m; r++)
+                        std::memcpy(hiddenOut->data() + hiddenOff + ((size_t)r * T + k) * (size_t)D,
+                                    tapTmp.data() + (size_t)r * D, (size_t)D * 4);
+                }
+            }
             G.eng.beginStep();
             attention(l, m, pos);
             if (cfg.moe()) {
@@ -884,8 +906,9 @@ bool LmModel::Impl::forward(const int* ids, int m, int pos, bool wantLogits, std
                 std::fprintf(stderr, "  L%d x rms %.6f\n", l, std::sqrt(s2 / (double)dbg.size()));
                 if (l == 0) {
                     if (const char* ad = std::getenv("INFERVK_LM_ADUMP")) {
-                        std::vector<float> av((size_t)m * D);
-                        G.eng.downloadNow(attn, av.data(), (uint64_t)m * D * 4);
+                        const int QDw = cfg.nHead * cfg.hd;
+                        std::vector<float> av((size_t)m * QDw);
+                        G.eng.downloadNow(attn, av.data(), (uint64_t)m * QDw * 4);
                         if (FILE* f = std::fopen(ad, "wb")) {
                             std::fwrite(av.data(), 4, av.size(), f);
                             std::fclose(f);
@@ -908,7 +931,7 @@ bool LmModel::Impl::forward(const int* ids, int m, int pos, bool wantLogits, std
             }
             // Transformers records hidden_states from every decoder layer but not from the final
             // norm, so hidden_states[-2] is the state after layer nLayer-2 (before the last layer).
-            if (hiddenOut && l + 2 == cfg.nLayer)
+            if (!taps && hiddenOut && l + 2 == cfg.nLayer)
                 G.eng.downloadNow(x, hiddenOut->data() + hiddenOff, (uint64_t)m * D * 4);
         } catch (const std::exception& ex) {
             e = std::string("layer ") + std::to_string(l) + ": " + ex.what();
@@ -958,7 +981,7 @@ bool LmModel::load(const std::string& ggufPath, const std::string& spvDir, const
         err = std::string("cannot allocate activations (lower --ctx or --vram-mb): ") + ex.what();
         return false;
     }
-    m->outNormDev = G.paramArena.alloc(align256((uint64_t)m->cfg.dim * 4));
+    m->outNormDev = gpu::allocParam(align256((uint64_t)m->cfg.dim * 4));
     std::vector<float> on = m->gguf.readFloat(m->outNorm.name);
     const bool gemmaOffset = m->cfg.gemma && !std::getenv("INFERVK_GEMMA_RAW");
     if (gemmaOffset)
@@ -976,7 +999,7 @@ bool LmModel::load(const std::string& ggufPath, const std::string& spvDir, const
             std::vector<float> w = m->gguf.readFloat(t->name);
             if (gemmaOffset)
                 for (float& v : w) v += 1.0f;
-            dst = G.paramArena.alloc(align256(w.size() * 4));
+            dst = gpu::allocParam(align256(w.size() * 4));
             G.eng.uploadNow(dst, w.data(), w.size() * 4);
             return true;
         };
@@ -1000,7 +1023,7 @@ bool LmModel::load(const std::string& ggufPath, const std::string& spvDir, const
                 if (!t) return false;
                 std::vector<float> b = m->gguf.readFloat(t->name);
                 if ((int)b.size() != expect) return false;
-                dst = G.paramArena.alloc(align256(b.size() * 4));
+                dst = gpu::allocParam(align256(b.size() * 4));
                 G.eng.uploadNow(dst, b.data(), b.size() * 4);
                 return true;
             };
@@ -1086,6 +1109,49 @@ bool LmModel::evalHidden(const std::vector<int>& ids, int& pos, std::vector<floa
         // Capture the penultimate decoder-layer state: that is what Transformers exposes as
         // hidden_states[-2] for Qwen3 (the final norm is not part of the recorded tuple).
         if (!m->forward(ids.data() + done, mRows, pos, false, &hidden, done * (size_t)D, err)) return false;
+        pos += mRows;
+        done += (size_t)mRows;
+    }
+    implPos_ = pos;
+    const auto t1 = std::chrono::steady_clock::now();
+    m->lastMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return true;
+}
+
+bool LmModel::evalTaps(const std::vector<int>& ids, int& pos, const std::vector<int>& taps,
+                       std::vector<float>& out, std::string& err) {
+    auto* m = impl_;
+    if (!m) {
+        err = "model not loaded";
+        return false;
+    }
+    if (ids.empty()) {
+        err = "empty token list";
+        return false;
+    }
+    if (taps.empty()) {
+        err = "empty tap list";
+        return false;
+    }
+    const int D = m->cfg.dim;
+    const size_t T = taps.size();
+    for (int t : taps)
+        if (t < 0 || t >= m->cfg.nLayer) {
+            err = "tap layer " + std::to_string(t) + " is outside 0.." + std::to_string(m->cfg.nLayer - 1);
+            return false;
+        }
+    out.assign((size_t)ids.size() * T * (size_t)D, 0.0f);
+    m->tapTmp.resize((size_t)m->chunk * (size_t)D);
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t done = 0;
+    while (done < ids.size()) {
+        const int mRows = (int)std::min<size_t>((size_t)m->chunk, ids.size() - done);
+        if (pos + mRows > m->cfg.ctxTrain) {
+            err = "context window exhausted";
+            return false;
+        }
+        if (!m->forward(ids.data() + done, mRows, pos, false, &out, done * T * (size_t)D, err, &taps, T))
+            return false;
         pos += mRows;
         done += (size_t)mRows;
     }

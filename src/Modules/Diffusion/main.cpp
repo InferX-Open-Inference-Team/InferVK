@@ -8,7 +8,10 @@
 #include "Modules/Diffusion/GenParams.hpp"
 #include "Modules/Diffusion/ModelSet.hpp"
 #include "infervk_product.h"
+#include "Modules/Diffusion/Krea2Te.hpp"
 #include "Modules/Diffusion/ThreeD.hpp"
+#include "Modules/GPU/vk_engine.hpp"
+#include "Modules/Lm/LmModel.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -16,6 +19,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -815,6 +819,70 @@ static void printThreeDProbe(const ofc::threed::Probe& p, const std::string& dir
     for (const auto& w : p.warn) std::printf("  warning:   %s\n", w.c_str());
 }
 
+// Krea2 text encoder harness: run Qwen3-VL-4B, keep the 12 hidden taps, dump them as f32.
+// This is the entry point step B (the Krea2 DiT) consumes; it also makes the encoder testable on
+// its own against tools/krea2_te_ref.py.
+static int runKrea2Te(int argc, char** argv) {
+    std::string te, prompt, out, idsFile, spv = "shaders";
+    for (int i = 2; i < argc; i++) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+        if (a == "--qwen" || a == "--te") te = next();
+        else if (a == "--prompt") prompt = next();
+        else if (a == "--out") out = next();
+        else if (a == "--ids") idsFile = next();
+        else if (a == "--spv") spv = next();
+        else {
+            std::printf("error: unknown option %s\n", a.c_str());
+            return 2;
+        }
+    }
+    if (te.empty()) {
+        std::printf("error: krea2-te needs --qwen <qwen3vl-4b.gguf>\n");
+        return 2;
+    }
+    if (prompt.empty() && idsFile.empty()) {
+        std::printf("error: krea2-te needs --prompt \"...\" or --ids <file>\n");
+        return 2;
+    }
+    std::string err;
+    ofc::lm::LmModel model;
+    ofc::lm::LmModel::Options lo;
+    lo.ctx = 1024;
+    lo.chunk = 128;
+    lo.stageMb = 128;
+    if (!model.load(te, spv, lo, err)) {
+        std::printf("error: text encoder load failed: %s\n", err.c_str());
+        return 1;
+    }
+    ofc::krea2::TextCond cond;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!ofc::krea2::encode(model, prompt, cond, err)) {
+        std::printf("error: encode failed: %s\n", err.c_str());
+        return 1;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("krea2-te: %d tokens x %d taps x %d dim, %.0f ms\n", cond.seq, ofc::krea2::kTapCount,
+                cond.dim, ms);
+    double rms = 0;
+    for (float v : cond.hidden) rms += (double)v * v;
+    rms = std::sqrt(rms / (double)cond.hidden.size());
+    std::printf("  hidden rms %.5f, ids:", rms);
+    for (int id : cond.ids) std::printf(" %d", id);
+    std::printf("\n");
+    if (!out.empty()) {
+        if (FILE* f = std::fopen(out.c_str(), "wb")) {
+            std::fwrite(cond.hidden.data(), 4, cond.hidden.size(), f);
+            std::fclose(f);
+            std::printf("  wrote %zu floats to %s\n", cond.hidden.size(), out.c_str());
+        } else {
+            std::printf("error: cannot write %s\n", out.c_str());
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     ofc::enableUtf8Console();
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -833,6 +901,7 @@ int main(int argc, char** argv) {
             std::printf("%s\n", INFERVK_VERSION);
             return 0;
         }
+        if (sub == "krea2-te") return runKrea2Te(argc, argv);
         if (sub == "lm" || sub == "audio" || sub == "server" || sub == "3d") {
             const std::string dir = selfDir();
             const std::string exe =

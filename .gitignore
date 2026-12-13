@@ -58,6 +58,9 @@ portfolio/
 !tools/
 tools/*
 !tools/flux_q4_convert.py
+!tools/krea2_te_convert.py
+!tools/krea2_te_ref.py
+!tools/krea2_te_probe.py
 tests/
 .workbuddy-ai/
 
