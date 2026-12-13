@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -613,6 +614,40 @@ bool ditForward(const std::string& ditGguf, const std::string& spvDir, const std
             gpu::gShutdown();
         } catch (...) {
         }
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------- sampler
+
+bool sample(const std::string& ditGguf, const std::string& spvDir, const std::vector<float>& cond, int condSeq,
+            int h, int w, int steps, float shift, unsigned seed, std::vector<float>& latent, std::string& err) {
+    // Flow matching, euler, cfg 1. Krea2-Turbo is step-distilled: 8 steps and *no* classifier-free
+    // guidance (the negative branch is not evaluated at all, not merely weighted to 1).
+    try {
+        if (steps < 1) steps = 8;
+        if (shift <= 0.0f) shift = 1.15f;
+        std::vector<float> sig((size_t)steps + 1);
+        for (int i = 0; i <= steps; i++) {
+            const float s = 1.0f - (float)i / (float)steps;   // 1 -> 0
+            sig[(size_t)i] = shift * s / (1.0f + (shift - 1.0f) * s);
+        }
+        std::mt19937 rng(seed ? seed : 1234u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        latent.assign((size_t)16 * h * w, 0.0f);
+        for (float& v : latent) v = nd(rng);
+
+        for (int i = 0; i < steps; i++) {
+            std::vector<float> vel;
+            // ComfyUI's flow models are driven with timestep = sigma * 1000.
+            if (!ditForward(ditGguf, spvDir, cond, condSeq, latent, h, w, sig[(size_t)i] * 1000.0f, vel, err))
+                return false;
+            const float d = sig[(size_t)i + 1] - sig[(size_t)i];
+            for (size_t k = 0; k < latent.size(); k++) latent[k] += d * vel[k];
+        }
+        return true;
+    } catch (const std::exception& ex) {
+        err = ex.what();
         return false;
     }
 }

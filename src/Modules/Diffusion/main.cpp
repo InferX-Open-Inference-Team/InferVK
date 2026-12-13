@@ -11,6 +11,7 @@
 #include "Modules/Diffusion/Krea2.hpp"
 #include "Modules/Diffusion/Krea2Te.hpp"
 #include "Modules/Diffusion/ThreeD.hpp"
+#include "Modules/GPU/gpu_ops.hpp"
 #include "Modules/GPU/vk_engine.hpp"
 #include "Modules/Lm/LmModel.hpp"
 
@@ -959,6 +960,79 @@ static int runKrea2Dit(int argc, char** argv) {
     return 0;
 }
 
+// Krea2 text->latent harness: prompt -> Qwen3-VL taps -> 8-step flow euler -> latent file.
+static int runKrea2Sample(int argc, char** argv) {
+    std::string unet, te, prompt, out, spv = "shaders";
+    int hw[2] = {0, 0}, steps = 8;
+    float shift = 1.15f;
+    unsigned seed = 1234;
+    for (int i = 2; i < argc; i++) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+        if (a == "--unet" || a == "--dit") unet = next();
+        else if (a == "--qwen" || a == "--te") te = next();
+        else if (a == "--prompt") prompt = next();
+        else if (a == "--out") out = next();
+        else if (a == "--spv") spv = next();
+        else if (a == "--steps") steps = std::atoi(next().c_str());
+        else if (a == "--shift") shift = (float)std::atof(next().c_str());
+        else if (a == "--seed") seed = (unsigned)std::strtoul(next().c_str(), nullptr, 10);
+        else if (a == "--hw") {
+            hw[0] = std::atoi(next().c_str());
+            hw[1] = std::atoi(next().c_str());
+        } else {
+            std::printf("error: unknown option %s\n", a.c_str());
+            return 2;
+        }
+    }
+    if (unet.empty() || te.empty() || prompt.empty() || !hw[0] || !hw[1]) {
+        std::printf("error: krea2-sample needs --unet <pig.gguf> --qwen <te.gguf> --prompt \"...\" --hw H W\n");
+        return 2;
+    }
+    std::string err;
+    std::vector<float> cond;
+    {
+        ofc::lm::LmModel model;
+        ofc::lm::LmModel::Options lo;
+        lo.ctx = 1024;
+        lo.chunk = 128;
+        lo.stageMb = 128;
+        if (!model.load(te, spv, lo, err)) {
+            std::printf("error: text encoder load failed: %s\n", err.c_str());
+            return 1;
+        }
+        ofc::krea2::TextCond tc;
+        if (!ofc::krea2::encode(model, prompt, tc, err)) {
+            std::printf("error: encode failed: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("text: %d tokens x %d taps\n", tc.seq, ofc::krea2::kTapCount);
+        cond = tc.hidden;
+        // The 4.08 GiB encoder and the 3.92 GiB DiT cannot coexist on an 8 GB card.
+    }
+    ofc::gpu::gShutdown();
+    std::vector<float> lat;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!ofc::krea2::sample(unet, spv, cond, (int)(cond.size() / 30720), hw[0], hw[1], steps, shift, seed, lat, err)) {
+        std::printf("error: sampling failed: %s\n", err.c_str());
+        return 1;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    double rms = 0;
+    for (float v : lat) rms += (double)v * v;
+    rms = std::sqrt(rms / (double)lat.size());
+    std::printf("krea2-sample: %dx%d latent, %d steps, shift %.2f, %.1f s, latent rms %.4f\n", hw[0], hw[1],
+                steps, shift, ms / 1000.0, rms);
+    if (!out.empty()) {
+        if (FILE* f = std::fopen(out.c_str(), "wb")) {
+            std::fwrite(lat.data(), 4, lat.size(), f);
+            std::fclose(f);
+            std::printf("  wrote %zu floats to %s\n", lat.size(), out.c_str());
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     ofc::enableUtf8Console();
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -979,6 +1053,7 @@ int main(int argc, char** argv) {
         }
         if (sub == "krea2-te") return runKrea2Te(argc, argv);
         if (sub == "krea2-dit") return runKrea2Dit(argc, argv);
+        if (sub == "krea2-sample") return runKrea2Sample(argc, argv);
         if (sub == "lm" || sub == "audio" || sub == "server" || sub == "3d") {
             const std::string dir = selfDir();
             const std::string exe =
