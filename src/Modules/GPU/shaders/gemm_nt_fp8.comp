@@ -48,6 +48,10 @@ void main(){
     uint co = zo * pc.sC;
     uint lda = pc.lda == 0u ? pc.K : pc.lda;
     uint ldc = pc.ldc == 0u ? pc.N : pc.ldc;
+    // Comfy-Org "fp8_scaled" checkpoints store a per-tensor multiplier in <name>.scale_weight; the
+    // plain diffusers fp8 export has none, which the host signals with pad == 0 (=> 1.0). Applying
+    // it once per element at the store keeps the inner loop unchanged.
+    float ws = pc.pad == 0u ? 1.0 : uintBitsToFloat(pc.pad);
 
     lut[tid] = e4m3(tid);
     barrier();
@@ -107,8 +111,8 @@ void main(){
             uint gr = by*BM + ty*TM + i;
             uint gc = bx*BN + tx*TN + j;
             if(gr < pc.M && gc < pc.N){
-                if(pc.mode == 0u) c[co + gr*ldc + gc] = acc[i][j];
-                else c[co + gr*ldc + gc] += acc[i][j];
+                if(pc.mode == 0u) c[co + gr*ldc + gc] = acc[i][j] * ws;
+                else c[co + gr*ldc + gc] += acc[i][j] * ws;
             }
         }
 }

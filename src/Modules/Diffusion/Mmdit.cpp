@@ -575,8 +575,15 @@ void gemmNt(const BufRef& A, const BufRef& B, const BufRef& C, uint32_t M, uint3
 }
 
 void gemmNtFp8(const BufRef& A, const BufRef& B, const BufRef& C, uint32_t M, uint32_t N, uint32_t K, uint32_t batch,
-               uint32_t sA, uint32_t sB, uint32_t sC) {
+               uint32_t sA, uint32_t sB, uint32_t sC, float wScale = 1.0f) {
     Pg pc{M, N, K, 0, sA, sB, sC, batch, 0, 0, 0, 0};
+    // `pad` is unused by gemm_nt_fp8; carry the per-tensor fp8 multiplier through it. 0 means "no
+    // scale" to the shader, which a real multiplier can never be, so the sentinel is unambiguous.
+    if (wScale != 1.0f) {
+        uint32_t bits;
+        std::memcpy(&bits, &wScale, 4);
+        pc.pad = bits;
+    }
     disp("gemm_nt_fp8", {A, B, C}, &pc, ceilDiv(N, 64), ceilDiv(M, 64), batch);
 }
 
@@ -611,9 +618,26 @@ struct Slot {
     uint64_t cap = 0;
     std::unordered_map<std::string, BufRef> w;  // quantized payloads
     std::unordered_map<std::string, BufRef> f;  // fp32 vectors (biases, norm scales)
+    // Per-tensor fp8 multiplier from a Comfy-Org "fp8_scaled" export (<name>.scale_weight). Absent
+    // for a plain diffusers fp8 export, where the stored bytes already carry the true magnitude.
+    std::unordered_map<std::string, float> wscale;
     std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> dims;
 };
 std::vector<uint8_t> gHost;
+
+// `name` is "<prefix>.weight"; a Comfy-Org fp8_scaled export puts the multiplier next to it as
+// "<prefix>.scale_weight" (NOT "<name>.scale_weight"). A plain diffusers fp8 export has no such
+// tensor, in which case the stored bytes already carry the true magnitude and 1.0 is correct.
+float fp8WeightScale(const Source& src, const std::string& name) {
+    static const std::string kDotW = ".weight";
+    std::string base = name;
+    if (base.size() > kDotW.size() && base.compare(base.size() - kDotW.size(), kDotW.size(), kDotW) == 0)
+        base.resize(base.size() - kDotW.size());
+    const WT* sw = src.find(base + ".scale_weight");
+    if (!sw) return 1.0f;
+    std::vector<float> v = readF32(src, base + ".scale_weight");
+    return v.empty() ? 1.0f : v[0];
+}
 
 void slotInit(Slot& s, uint64_t bytes) {
     s.cap = (bytes + 4095) / 4096 * 4096 + (1ull << 20);
@@ -623,6 +647,7 @@ void slotInit(Slot& s, uint64_t bytes) {
 void slotLoad(Slot& s, const Source& src, const std::vector<std::string>& names) {
     s.w.clear();
     s.f.clear();
+    s.wscale.clear();
     s.dims.clear();
     // Partially resident checkpoints: bind whatever the weight pools already hold, then let the
     // streaming loop below fetch the tensors that did not fit. Both kinds of BufRef live in the
@@ -646,8 +671,13 @@ void slotLoad(Slot& s, const Source& src, const std::vector<std::string>& names)
             }
             auto r = gRes.map.find(n);
             if (r == gRes.map.end()) continue;  // did not fit in the pools: streamed below
-            if (t.shape.size() >= 2 && t.dtype == "F8_E4M3") s.w[n] = r->second;
-            else s.f[n] = r->second;
+            if (t.shape.size() >= 2 && t.dtype == "F8_E4M3") {
+                s.w[n] = r->second;
+                float sc = fp8WeightScale(src, n);
+                if (sc != 1.0f) s.wscale[n] = sc;
+            } else {
+                s.f[n] = r->second;
+            }
         }
     }
     gHost.clear();
@@ -707,6 +737,10 @@ void slotLoad(Slot& s, const Source& src, const std::vector<std::string>& names)
         uint32_t rows = t.shape.size() >= 2 ? (uint32_t)t.shape[0] : (uint32_t)nel;
         uint32_t cols = t.shape.size() >= 2 ? (uint32_t)t.shape[1] : 1;
         s.dims[n] = {rows, cols};
+        if (!f32) {
+            float sc = fp8WeightScale(src, n);
+            if (sc != 1.0f) s.wscale[n] = sc;
+        }
     }
     if (gHost.size() > s.cap) {
         char m[320];
@@ -757,7 +791,8 @@ BufRef linearSlot(const Slot& s, const BufRef& x, const std::string& prefix, uin
         gemmNtQ4(x, w, y, sc, rows, nout, nin, 1, 0, 0, 0);
     } else {
         BufRef w = viewBytes(slotW(s, wn), rowOff * nin);
-        gemmNtFp8(x, w, y, rows, nout, nin, 1, 0, 0, 0);
+        auto sc = s.wscale.find(wn);
+        gemmNtFp8(x, w, y, rows, nout, nin, 1, 0, 0, 0, sc == s.wscale.end() ? 1.0f : sc->second);
     }
     // a row offset slices the weight rows *and* the matching bias slice; reading the bias from
     // the start of the tensor silently pairs the MLP half of single_blocks.linear1 with the qkv
