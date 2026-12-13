@@ -61,6 +61,9 @@ tools/*
 !tools/krea2_te_convert.py
 !tools/krea2_te_ref.py
 !tools/krea2_te_probe.py
+!tools/krea2_ref.py
+!tools/gguf_repair_align.py
+!tools/moss_layout.py
 tests/
 .workbuddy-ai/
 
