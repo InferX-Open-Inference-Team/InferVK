@@ -4645,6 +4645,11 @@ RunResult run(EvalModel& m, const GenParams& in, const ProgressFn& onProgress) {
                 }
             }
             if (gArch != 1) {  // SD1.5 has no CLIP-G: the cross-attn context is CLIP-L only
+            // ModelSet no longer rejects a model without CLIP-G, so the arch check has to happen
+            // here: only SDXL/Flux need the second encoder and only they can fail on a missing one.
+            if (p.models.te2.empty())
+                fail("missing text encoder (CLIP-G); this checkpoint needs one, pass --te2 or keep "
+                     "text_encoder_2/ next to the model");
             report(onProgress, Progress::Kind::Encode, 0, 0, 0.14, 0.0, "encoding prompt (clip-g)");
             loadOneTextEncoder(p, 1);
             {

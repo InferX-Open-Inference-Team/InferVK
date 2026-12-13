@@ -377,6 +377,16 @@ bool resolveModels(GenParams& p, ModelSet& out, std::string& err) {
         return false;
     }
     bool fromFull = full && m.unet == full->path;
+    // An explicitly passed --unet is not part of the folder scan, so a single-file checkpoint given
+    // that way never had its text encoders or VAE filled in and died on "missing text encoder".
+    // classifyFile() only parses the safetensors JSON header, so asking it here costs a header read.
+    Found explicitFull{-1, {}};
+    if (!fromFull && classifyFile(m.unet, fs::path(m.unet).filename().string()) == kFull) {
+        explicitFull.cls = kFull;
+        explicitFull.path = m.unet;
+        full = &explicitFull;
+        fromFull = true;
+    }
     if (fromFull) {
         if (m.te1.empty()) m.te1 = full->path;
         if (m.te2.empty()) m.te2 = full->path;
@@ -384,9 +394,10 @@ bool resolveModels(GenParams& p, ModelSet& out, std::string& err) {
         out.warn.push_back("using single-file checkpoint: " + full->path +
                            " (text encoders and VAE are read from it)");
     }
-    if (m.te1.empty() || m.te2.empty()) {
-        err = std::string("missing text encoder (") + (m.te1.empty() ? "CLIP-L" : "CLIP-G") +
-              "); pass --te1/--te2 or keep text_encoder/ and text_encoder_2/ next to the model";
+    // CLIP-G is only demanded when the arch actually has one. SD1.5 checkpoints carry a single
+    // encoder, so requiring te2 here made every SD1.5 single-file model unresolvable.
+    if (m.te1.empty()) {
+        err = "missing text encoder (CLIP-L); pass --te1 or keep text_encoder/ next to the model";
         return false;
     }
     // A full-checkpoint GGUF carries the VAE it was trained with. Prefer that over an unrelated
@@ -404,9 +415,24 @@ bool resolveModels(GenParams& p, ModelSet& out, std::string& err) {
     // tokenizers can be skipped when the caller supplies ids or raw embeddings
     bool needTok = p.condTokens.empty() && p.embCondFile.empty();
     if (needTok) {
-        if (m.tok1.empty() || m.tok2.empty()) {
-            err = std::string("missing tokenizer (") + (m.tok1.empty() ? "vocab.json/merges.txt" : "tokenizer_2") +
-                  "); pass --tok/--tok2, --model-dir, or feed raw embeddings with --emb-cond";
+        // An explicit --unet brings no folder scan, so fall back to the checkpoint's own directory:
+        // the usual single-file export keeps vocab.json + merges.txt beside the .safetensors.
+        if (m.tok1.empty() && fromFull) {
+            const std::string parent = fs::path(m.unet).parent_path().string();
+            auto hasTok = [](const std::string& d) {
+                return !d.empty() && fs::is_regular_file(join(d, "vocab.json")) &&
+                       fs::is_regular_file(join(d, "merges.txt"));
+            };
+            if (hasTok(parent)) m.tok1 = parent;
+            else if (hasTok(join(parent, "tokenizer"))) m.tok1 = join(parent, "tokenizer");
+        }
+        // CLIP-L and CLIP-G share one BPE vocabulary, so a single tokenizer serves both: SD1.5 ships
+        // only one by design, and SDXL exports usually ship tokenizer_2 as a copy of it. Requiring
+        // tok2 separately made every single-file SD1.5 checkpoint unresolvable.
+        if (m.tok2.empty()) m.tok2 = m.tok1;
+        if (m.tok1.empty()) {
+            err = std::string("missing tokenizer (vocab.json/merges.txt); pass --tok, --model-dir, or feed "
+                              "raw embeddings with --emb-cond");
             return false;
         }
     }
